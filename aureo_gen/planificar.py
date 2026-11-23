@@ -1,0 +1,302 @@
+"""
+Planificador de Aureo (decisión 038 de Jarvis): desde una foto (o solo una descripción) y las medidas, decide el mueble
+pieza por pieza: qué es cada pieza, dónde va, con qué se hace (Blender o Meshy), cuáles se mueven, qué requiere qué y con
+qué nivel de detalle se le pide cada pieza a Meshy. El plan lo revisa y lo corrige la persona antes de gastar.
+
+Reutiliza la preconfiguración del generador de muebles de Aureo, no la reescribe:
+  - generator_muebles.vision / categorias: qué objeto de la foto es el producto, su categoría y si va al piso o a la pared,
+    con la nota de cada categoría (puertas cerradas, estantes vacíos, patas completas…).
+  - generator.prompts + image_prep + proporcion: la vista frontal limpia con la excepción del herraje (el grifo y las
+    manillas se quedan) y la silueta corregida a la proporción real. El plan se mide sobre esa imagen, como se hizo a mano
+    con el mueble de cocina.
+"""
+import json
+from pathlib import Path
+
+from generator import analizar, config, image_prep, net, prompts, proporcion
+from generator_muebles import categorias, vision
+
+TIPOS = ["carcasa", "panel", "cubierta", "puerta", "cajon", "repisa", "rejilla", "pata", "cilindro", "tirador", "vidrio",
+         "cubeta", "llave", "cojin", "organica"]
+FORMAS = ["", "barra", "pomo", "perfil", "cilindro", "conica", "cuadrada", "vidrio", "cuello_cisne", "cojin", "caja"]
+TIPOS_MAT = ["madera", "melamina", "laca", "metal", "cromo", "vidrio", "piedra", "plastico", "tela", "cuero", "espejo"]
+TEXTURAS = ["ninguna", "madera", "granito", "marmol"]
+MESHY_POLY = {"bajo": 6000, "medio": 15000, "alto": 40000}
+
+ESQUEMA = {
+    "type": "object", "additionalProperties": False,
+    "required": ["nombre", "categoria", "colocacion", "resumen", "medidas", "materiales", "piezas", "supuestos"],
+    "properties": {
+        "nombre": {"type": "string"},
+        "categoria": {"type": "string"},
+        "colocacion": {"type": "string", "enum": ["piso", "pared", "superficie"]},
+        "resumen": {"type": "string"},
+        "medidas": {"type": "object", "additionalProperties": False, "required": ["ancho", "fondo", "alto"],
+                    "properties": {"ancho": {"type": "number"}, "fondo": {"type": "number"}, "alto": {"type": "number"}}},
+        "materiales": {"type": "array", "items": {
+            "type": "object", "additionalProperties": False, "required": ["id", "nombre", "tipo", "color", "textura"],
+            "properties": {"id": {"type": "string"}, "nombre": {"type": "string"}, "tipo": {"type": "string", "enum": TIPOS_MAT},
+                           "color": {"type": "string"}, "textura": {"type": "string", "enum": TEXTURAS}}}},
+        "piezas": {"type": "array", "items": {
+            "type": "object", "additionalProperties": False,
+            "required": ["id", "nombre", "tipo", "metodo", "x", "y", "z", "ancho", "fondo", "alto", "material", "animar",
+                         "bisagra", "padre", "requiere", "espesor", "forma", "igual_a", "descripcion", "prompt_imagen", "detalle"],
+            "properties": {
+                "id": {"type": "string"}, "nombre": {"type": "string"},
+                "tipo": {"type": "string", "enum": TIPOS}, "metodo": {"type": "string", "enum": ["blender", "meshy"]},
+                "x": {"type": "number"}, "y": {"type": "number"}, "z": {"type": "number"},
+                "ancho": {"type": "number"}, "fondo": {"type": "number"}, "alto": {"type": "number"},
+                "material": {"type": "string"}, "animar": {"type": "boolean"},
+                "bisagra": {"type": "string", "enum": ["ninguna", "izquierda", "derecha", "arriba", "abajo"]},
+                "padre": {"type": "string"}, "requiere": {"type": "string"}, "espesor": {"type": "number"},
+                "forma": {"type": "string", "enum": FORMAS}, "igual_a": {"type": "string"},
+                "descripcion": {"type": "string"}, "prompt_imagen": {"type": "string"},
+                "detalle": {"type": "string", "enum": ["bajo", "medio", "alto"]}}}},
+        "supuestos": {"type": "array", "items": {"type": "string"}},
+    },
+}
+
+INSTRUCCION = """Eres el planificador de Aureo, un generador de muebles 3D a escala real. Tu salida se construye tal cual: un
+programa en Blender arma cada pieza como una caja con la posición y el tamaño que digas, y las piezas orgánicas se generan
+con IA (Meshy) desde una imagen de primer plano y se ajustan a su caja. Planifica el mueble pieza por pieza.
+
+DATOS
+- Medidas reales del mueble (cm): ancho {ancho}, fondo {fondo}, alto {alto}.{extra_alto}
+- Categoría que sugiere la visión: {categoria} (va {colocacion}). Cuidado propio de esa categoría: {nota}
+  Puede estar equivocada: en "categoria" escribe la correcta, una de: {lista}. "colocacion": piso, pared o superficie.
+- Modo pedido: {modo_texto}
+- Animaciones: {animaciones}
+- Nivel de detalle por defecto para Meshy: {detalle}
+- Indicaciones de la persona: {prompt}
+{imagenes}
+
+SISTEMA DE COORDENADAS (cm)
+- Origen en la esquina FRONTAL-IZQUIERDA del mueble, a nivel del piso (mirando el mueble de frente).
+- x hacia la derecha (0 a ancho), y hacia ATRÁS (0 es la cara del frente, fondo es la pared de atrás), z hacia arriba.
+- Cada pieza es una caja: (x, y, z) es su esquina frontal-izquierda-inferior y (ancho, fondo, alto) su tamaño.
+- z = 0 es el PISO y crece hacia ARRIBA: lo que va arriba (un congelador superior, una cubierta, un techo) tiene z MAYOR
+  que lo que va abajo (un zócalo, un cajón inferior). x = 0 es el borde IZQUIERDO visto de frente.
+- Todo dentro del mueble, salvo lo que sobresale hacia el frente (tiradores: y negativo hasta -6) o hacia arriba (una llave
+  o grifo sobre la cubierta: z por sobre el alto).
+
+CÓMO SE ARMA UN MUEBLE DE PANELES (closet, cómoda, mueble de cocina, velador, vitrina, librero, alacena, refrigerador)
+- Una "carcasa" (costados, techo, piso y fondo; abierta al frente) detrás de las puertas: y desde el grosor de las puertas
+  (1,8 cm) hasta el fondo. "espesor" = grosor de sus tableros (1,5 a 2,5 cm). Si los costados son distintos (roble vs
+  blanco), usa paneles separados en vez de carcasa.
+- Puertas: tipo "puerta", en y = 0 con fondo 1,8 (vidrio o marco: forma "vidrio"). bisagra: izquierda o derecha (las que
+  abren hacia el lado), abajo (abatible que cae hacia el frente) o arriba (sube). Deja 0,3 cm entre puertas vecinas.
+- Cajones: tipo "cajon": la caja es el cajón entero: el frente en y = 0 y su fondo hacia atrás (casi todo el fondo del
+  mueble). Se arma solo el frente, los costados y el piso.
+- Repisas interiores: "repisa" (tablero) o "rejilla" (de alambre, como la de un refrigerador). Si quedan detrás de una
+  puerta, "requiere" = id de esa puerta.
+- Tiradores: tipo "tirador" (forma barra, pomo o perfil) con "padre" = id de la puerta o cajón que mueven, apoyados en su
+  cara del frente (y de -3 a 0). La caja del tirador es la barra completa (una barra vertical: ancho ~1,5, alto 10-30).
+- Zócalo, cubierta (tipo "cubierta"), divisiones y travesaños: "panel". Patas: "pata" (forma cilindro, conica o cuadrada).
+- Cubeta de lavaplatos: "cubeta" (abierta arriba): su borde arriba a ras de la cubierta y su profundidad real (15 a 20 cm),
+  hundida en la carcasa; la cubierta se calará sola donde esté la cubeta. Llave o grifo: "llave", apoyada sobre la cubierta.
+- Tapizados (sofá, sillón, cama): "cojin" para asientos, respaldos y brazos, sobre una base de "panel" o "pata".
+
+BLENDER O MESHY (campo "metodo")
+- "blender": lo geométrico y lo que necesita medidas exactas: tableros, puertas, cajones, repisas, rejillas, perfiles,
+  patas rectas, cubiertas, cubetas, vidrios.
+- "meshy" (solo en el modo híbrido): lo orgánico o con terminaciones específicas que en Blender quedaría genérico:
+  manillas o pomos con diseño, una llave o grifo con forma especial, patas torneadas o talladas, adornos, molduras
+  ornamentales, cojines con forma compleja. Para esas piezas usa tipo "organica" (o "tirador"/"llave" con metodo meshy),
+  "descripcion" en español (qué es, material y terminación, como se ve en la foto), "prompt_imagen" en inglés: un primer
+  plano de ESA pieza sola, aislada sobre fondo blanco, de frente, completa, con su material y terminación, sin el resto del
+  mueble; y "detalle": bajo (pieza chica y simple), medio, alto (pieza protagonista con mucho detalle).
+  "forma" en una pieza de Meshy: la aproximación geométrica si Meshy fallara (barra, pomo, cilindro, cuello_cisne, cojin).
+- Piezas idénticas repetidas (cuatro manillas iguales): la primera lleva el pedido a Meshy y las demás "igual_a" = id de la
+  primera, para generarla una sola vez.
+- En modo solo Blender, nada va con meshy: las piezas especiales se aproximan con su tipo (tirador, llave, cojin).
+
+ANIMACIONES ("animar")
+- Si se pidieron: puertas (con su bisagra), cajones y las repisas o rejillas que se pueden sacar. Lo demás, false.
+- Si no se pidieron: todo false.
+
+MATERIALES
+- Pocos materiales (2 a 6), con el color real de la foto en hex (#rrggbb) y textura madera, granito o marmol cuando
+  corresponda. Interiores claros si no se ven.
+
+OTROS CAMPOS
+- id: corto, en minúsculas, sin espacios, único (puerta_izq, cajon_1, manilla_1…). nombre: en español, para la persona.
+- Campos que no aplican: "" (padre, requiere, igual_a, descripcion, prompt_imagen), 0 (espesor), "ninguna" (bisagra), ""
+  (forma) y detalle "medio".
+- resumen: 1 o 2 frases de cómo es el mueble. supuestos: lo que tuviste que suponer (lo que no se ve en la foto).
+- Mide sobre la imagen limpia: las proporciones de puertas, cajones y divisiones salen de ahí, como fracción del ancho y del
+  alto reales. Prefiere menos piezas bien puestas que muchas mal puestas (máximo 60).
+- ANTES DE RESPONDER revisa: cada cosa que la persona o la foto dicen que va arriba, abajo, a la izquierda o a la derecha
+  está donde corresponde según z y x; ninguna pieza se sale del mueble; las puertas cubren el frente sin superponerse."""
+
+MODOS = {
+    "blender": "IA + Blender: todo el mueble con geometría exacta en Blender (sin Meshy).",
+    "hibrido": "IA + Blender + Meshy: la estructura en Blender y las piezas orgánicas o con terminaciones especiales en Meshy.",
+}
+
+
+def _texto(resp):
+    return analizar._texto_de_respuesta(resp)
+
+
+def _llamar_plan(contenido, modelo):
+    clave = config.exigir(config.OPENAI_API_KEY, "OPENAI_API_KEY")
+    cuerpo = {"model": modelo, "input": [{"role": "user", "content": contenido}],
+              "text": {"format": {"type": "json_schema", "name": "plan_mueble", "schema": ESQUEMA, "strict": True}}}
+    resp = net.post_json(f"{config.OPENAI_BASE}/responses", cuerpo, {"Authorization": f"Bearer {clave}"}, timeout=600)
+    datos = json.loads(_texto(resp))
+    return datos, resp.get("usage", {})
+
+
+def limpiar_foto(foto: Path, carpeta: Path, medidas, tiene_grifo=False, alto_extra=0, log=print):
+    """Paso 0 y 1 de Aureo: qué producto es, su categoría, y la vista frontal limpia con la proporción real."""
+    carpeta.mkdir(parents=True, exist_ok=True)
+    entrada, _ = image_prep.preparar_entrada(foto, carpeta / "entrada.png")
+    analisis = vision.analizar_mueble(entrada, carpeta)
+    objeto = analizar.elegir(analisis, auto=True)
+    categoria, _, confianza = vision.resolver_categoria(analisis)
+    frase = analizar.frase(objeto)
+    alto, ancho, largo = medidas["alto"], medidas["ancho"], medidas["fondo"]
+    sin_alto = tiene_grifo and not alto_extra
+    texto_med = prompts.texto_medidas("frontal", alto, ancho, largo, tiene_grifo=sin_alto)
+    destino = carpeta / "frontal.png"
+    log("La IA está dejando solo el mueble, de frente y con su proporción real…")
+    ruta, meta = image_prep.generar_vista(entrada, destino, "frontal", "blanco", "", None, None, frase, texto_med)
+    if not sin_alto:
+        rel = proporcion.objetivo("frontal", alto + (alto_extra or 0), ancho, largo)
+        if rel:
+            crudo = ruta.with_name("frontal_crudo.png")
+            ruta.replace(crudo)
+            ajuste = proporcion.corregir(crudo, rel, ruta)
+            if not ajuste or not ajuste.get("aplicado"):
+                crudo.replace(ruta)
+    return {"entrada": entrada, "frontal": ruta, "categoria": categoria, "confianza": confianza,
+            "objeto": frase, "costo_usd": float(meta.get("costo_usd") or config.costo_imagen())}
+
+
+def planificar(medidas, modo="hibrido", animaciones=True, detalle="medio", prompt="", foto=None, carpeta=None,
+               tiene_grifo=False, alto_extra=0, categoria="", log=print):
+    """Devuelve (plan normalizado, informe). foto: Path o None (solo con la descripción)."""
+    carpeta = Path(carpeta)
+    contenido, costo, info = [], 0.0, {}
+    if foto:
+        info = limpiar_foto(Path(foto), carpeta, medidas, tiene_grifo, alto_extra, log)
+        costo += info["costo_usd"]
+        categoria = categoria or info["categoria"]
+    perfil = categorias.perfil(categoria or "otro")
+    imagenes = ("- Imagen 1: la foto original del cliente (materiales, colores y detalles).\n"
+                "- Imagen 2: la vista frontal limpia, con la proporción real del mueble (mide aquí).") if foto else \
+        "- No hay foto: diseña el mueble según las indicaciones, con proporciones creíbles."
+    texto = INSTRUCCION.format(
+        ancho=medidas["ancho"], fondo=medidas["fondo"], alto=medidas["alto"],
+        extra_alto=(f" Además, sobre la cubierta hay una llave o grifo de unos {alto_extra} cm." if alto_extra else
+                    " La foto muestra una llave o grifo encima: el alto es SIN la llave." if tiene_grifo else ""),
+        categoria=perfil["categoria"], colocacion="al piso" if perfil["colocacion"] == "piso" else f"en la {perfil['colocacion']}",
+        nota=perfil.get("nota") or "—", modo_texto=MODOS.get(modo, MODOS["hibrido"]),
+        animaciones="sí, puertas, cajones y repisas que se sacan" if animaciones else "no",
+        detalle=detalle, prompt=prompt or "(ninguna)", imagenes=imagenes, lista=", ".join(categorias.lista()))
+    contenido.append({"type": "input_text", "text": texto})
+    if foto:
+        contenido.append({"type": "input_image", "image_url": analizar._data_uri(info["entrada"])})
+        contenido.append({"type": "input_image", "image_url": analizar._data_uri(info["frontal"])})
+    log("La IA está planificando las piezas del mueble…")
+    modelo = config.var("AUREO_MODELO_PLAN", "gpt-5.4")
+    try:
+        plan, uso = _llamar_plan(contenido, modelo)
+    except net.HttpError as e:
+        if e.codigo not in (400, 403, 404):
+            raise
+        modelo = config.OPENAI_VISION_MODEL
+        plan, uso = _llamar_plan(contenido, modelo)
+    plan = normalizar(plan, medidas, modo)
+    plan["modo"], plan["animaciones"], plan["detalle"] = modo, bool(animaciones), detalle
+    # la categoría la decide el plan (la visión fue la pista); lo que no está en la tabla de Aureo queda «otro»
+    cat = str(plan.get("categoria") or "").strip().lower()
+    plan["categoria"] = cat if cat in categorias.CATEGORIAS else perfil["categoria"]
+    if plan.get("colocacion") not in ("piso", "pared", "superficie"):
+        plan["colocacion"] = categorias.perfil(plan["categoria"])["colocacion"]
+    return plan, {"modelo": modelo, "uso": uso, "costo_imagen_usd": round(costo, 4), "foto": info.get("objeto", "")}
+
+
+def _num(v, defecto=0.0):
+    try:
+        return float(v)
+    except (TypeError, ValueError):
+        return defecto
+
+
+def normalizar(plan, medidas=None, modo=None):
+    """Lo que llega de la IA o de la pantalla, dentro de reglas: ids únicos, cajas dentro del mueble (con lo que puede
+    sobresalir), referencias que existen, nada de Meshy en el modo solo Blender. No inventa piezas."""
+    m = medidas or plan.get("medidas") or {}
+    A, F, H = (max(1.0, _num(m.get(k), 50)) for k in ("ancho", "fondo", "alto"))
+    plan["medidas"] = {"ancho": round(A, 1), "fondo": round(F, 1), "alto": round(H, 1)}
+    modo = modo or plan.get("modo") or "hibrido"
+    mats, vistos = [], set()
+    for mt in plan.get("materiales") or []:
+        i = str(mt.get("id") or "").strip()[:30] or f"mat{len(mats) + 1}"
+        if i in vistos:
+            continue
+        vistos.add(i)
+        color = str(mt.get("color") or "#cccccc")
+        if not (len(color) == 7 and color.startswith("#")):
+            color = "#cccccc"
+        mats.append({"id": i, "nombre": str(mt.get("nombre") or i)[:40], "tipo": mt.get("tipo") if mt.get("tipo") in TIPOS_MAT else "melamina",
+                     "color": color, "textura": mt.get("textura") if mt.get("textura") in TEXTURAS else "ninguna"})
+    plan["materiales"] = mats
+    ids_mat = {x["id"] for x in mats}
+    piezas, ids = [], set()
+    for p in (plan.get("piezas") or [])[:80]:
+        i = "".join(c for c in str(p.get("id") or "").lower() if c.isalnum() or c == "_")[:40] or f"pieza_{len(piezas) + 1}"
+        while i in ids:
+            i += "_b"
+        ids.add(i)
+        q = {k: p.get(k) for k in ESQUEMA["properties"]["piezas"]["items"]["required"]}
+        q["id"] = i
+        q["nombre"] = str(p.get("nombre") or i)[:60]
+        q["tipo"] = p.get("tipo") if p.get("tipo") in TIPOS else "panel"
+        q["metodo"] = "meshy" if p.get("metodo") == "meshy" and modo != "blender" else "blender"
+        for k, maximo in (("ancho", A + 20), ("fondo", F + 20), ("alto", H + 80)):
+            q[k] = round(min(max(_num(p.get(k), 1), 0.2), maximo), 2)
+        q["x"] = round(min(max(_num(p.get("x")), -10), A + 10 - q["ancho"]), 2)
+        q["y"] = round(min(max(_num(p.get("y")), -10), F + 5 - q["fondo"]), 2)
+        q["z"] = round(min(max(_num(p.get("z")), 0), H + 80 - q["alto"]), 2)
+        q["material"] = p.get("material") if p.get("material") in ids_mat else (mats[0]["id"] if mats else "")
+        q["animar"] = bool(p.get("animar")) and q["tipo"] in ("puerta", "cajon", "repisa", "rejilla")
+        q["bisagra"] = p.get("bisagra") if p.get("bisagra") in ("ninguna", "izquierda", "derecha", "arriba", "abajo") else "ninguna"
+        if q["tipo"] == "puerta" and q["animar"] and q["bisagra"] == "ninguna":
+            q["bisagra"] = "izquierda"
+        q["espesor"] = round(min(max(_num(p.get("espesor")), 0), 10), 2)
+        q["forma"] = p.get("forma") if p.get("forma") in FORMAS else ""
+        q["detalle"] = p.get("detalle") if p.get("detalle") in MESHY_POLY else "medio"
+        for k in ("padre", "requiere", "igual_a", "descripcion", "prompt_imagen"):
+            q[k] = str(p.get(k) or "")[:600]
+        if p.get("asset"):
+            q["asset"] = str(p["asset"])[:40]
+        piezas.append(q)
+    for q in piezas:
+        for k in ("padre", "requiere", "igual_a"):
+            if q[k] and (q[k] not in ids or q[k] == q["id"]):
+                q[k] = ""
+        if q["igual_a"] and next(x for x in piezas if x["id"] == q["igual_a"])["metodo"] != "meshy":
+            q["igual_a"] = ""
+        if q["metodo"] == "meshy" and not q["prompt_imagen"]:
+            q["prompt_imagen"] = f"Close-up product photo of a single {q['nombre']}, isolated on a white background"
+    # lo que se saca de detrás de una puerta la necesita abierta, aunque la IA no lo haya dicho
+    puertas = [x for x in piezas if x["tipo"] == "puerta"]
+    for q in piezas:
+        if q["tipo"] in ("cajon", "repisa", "rejilla") and q["animar"] and not q["requiere"]:
+            cx, cz = q["x"] + q["ancho"] / 2, q["z"] + q["alto"] / 2
+            delante = [d for d in puertas if d["x"] <= cx <= d["x"] + d["ancho"] and d["z"] <= cz <= d["z"] + d["alto"] and d["y"] <= q["y"]]
+            if delante:
+                q["requiere"] = delante[0]["id"]
+    plan["piezas"] = piezas
+    plan["supuestos"] = [str(s)[:300] for s in (plan.get("supuestos") or [])][:12]
+    plan["nombre"] = str(plan.get("nombre") or "Mueble")[:80]
+    plan["resumen"] = str(plan.get("resumen") or "")[:600]
+    return plan
+
+
+def costo_estimado(plan):
+    """Lo que costaría construir: una imagen + una tarea de Meshy por pieza única de Meshy."""
+    unicas = [p for p in plan["piezas"] if p["metodo"] == "meshy" and not p.get("igual_a") and not p.get("asset")]
+    return {"piezas_meshy": len(unicas), "usd": round(len(unicas) * (config.costo_imagen() + 0.65), 2)}

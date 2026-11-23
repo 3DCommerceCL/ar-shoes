@@ -1,0 +1,441 @@
+"""
+Constructor general de muebles en Blender (Aureo, decisión 038 de Jarvis): arma un mueble desde un PLAN en JSON, sin un
+script por producto. Generaliza lo que se hizo a mano con el refrigerador y el mueble de cocina (generator_partes).
+
+    blender -b --python aureo_gen/construir.py -- <plan.json> <salida_dir>
+
+El plan (lo arma planificar.py con IA y lo corrige la persona en Jarvis):
+  medidas {ancho, fondo, alto} en cm · materiales [{id, tipo, color, textura}] · piezas [...]
+Cada pieza es una caja en cm con origen en la esquina FRONTAL-IZQUIERDA-PISO del mueble: x hacia la derecha, y hacia atrás
+(el frente está en y = 0; tiradores y llaves pueden salir hacia y < 0), z hacia arriba. En Blender: X ancho, Y fondo (el
+frente mira a -Y), Z alto, metros, el mueble centrado en X e Y y apoyado en Z = 0 (la convención del generador).
+
+Las piezas de Meshy llegan ya escaladas a su medida exacta (gltf_scale.escalar, modo exacto) en `glb`: aquí solo se
+ubican. Sin GLB, una pieza orgánica se aproxima con geometría (forma) para que el mueble no quede incompleto.
+
+Sale: modelo.glb (una acción por pieza que se mueve: abrir_<id> / sacar_<id>), piezas.json (para el visor de Jarvis:
+botones, estados y qué requiere qué) y medidas.json (lo medido en el modelo armado).
+Trampas de Blender 5.1 (ver blender_util): emparentar con view_layer.update antes; acciones por objeto y exportación en
+modo ACTIONS.
+"""
+import json
+import math
+import sys
+from pathlib import Path
+
+import bpy
+from mathutils import Vector
+
+sys.path.insert(0, str(Path(__file__).resolve().parent))
+import blender_util as bu  # noqa: E402
+
+argv = sys.argv[sys.argv.index("--") + 1:]
+PLAN = json.loads(Path(argv[0]).read_text(encoding="utf-8"))
+SALIDA = Path(argv[1])
+SALIDA.mkdir(parents=True, exist_ok=True)
+
+M = PLAN["medidas"]
+A, F, H = M["ancho"] / 100, M["fondo"] / 100, M["alto"] / 100
+FPS = 30
+escena = bu.limpiar(FPS)
+
+
+def X(x):
+    return x / 100 - A / 2
+
+
+def Y(y):
+    return y / 100 - F / 2
+
+
+def Z(z):
+    return z / 100
+
+
+def rangos(p):
+    return ((X(p["x"]), X(p["x"] + p["ancho"])), (Y(p["y"]), Y(p["y"] + p["fondo"])), (Z(p["z"]), Z(p["z"] + p["alto"])))
+
+
+def hex_rgb(h):
+    h = (h or "#cccccc").lstrip("#")
+    if len(h) != 6:
+        h = "cccccc"
+    srgb = [int(h[i:i + 2], 16) / 255 for i in (0, 2, 4)]
+    # el color del plan es sRGB (el que se ve en la foto); Blender trabaja en lineal
+    return tuple(c / 12.92 if c <= 0.04045 else ((c + 0.055) / 1.055) ** 2.4 for c in srgb)
+
+
+# ---------------- materiales ----------------
+TEXTURAS = {}
+
+
+def textura(tipo, color):
+    clave = (tipo, color)
+    if clave not in TEXTURAS:
+        if tipo == "madera":
+            rgb = bu.textura_roble(n=512, color=color)
+        elif tipo == "marmol":
+            rgb = bu.textura_granito(n=512, base=0.93, semilla=7)
+            rgb = rgb * (sum(color) / 3 / 0.9)
+        else:  # granito
+            rgb = bu.textura_granito(n=512, base=0.78)
+            rgb = rgb * (sum(color) / 3 / 0.78)
+        TEXTURAS[clave] = bu.textura(f"tex_{tipo}_{len(TEXTURAS)}", rgb.clip(0, 1))
+    return TEXTURAS[clave]
+
+
+PARAMS = {  # tipo → (metal, aspereza, alfa)
+    "madera": (0, 0.6, None), "melamina": (0, 0.4, None), "laca": (0, 0.22, None), "metal": (0.85, 0.35, None),
+    "cromo": (0.9, 0.14, None), "vidrio": (0, 0.05, 0.28), "piedra": (0, 0.35, None), "plastico": (0, 0.45, None),
+    "tela": (0, 0.92, None), "cuero": (0, 0.5, None), "espejo": (1.0, 0.03, None),
+}
+MATS = {}
+for m in PLAN.get("materiales", []):
+    tipo = m.get("tipo", "melamina")
+    metal, asp, alfa = PARAMS.get(tipo, (0, 0.5, None))
+    color = hex_rgb(m.get("color"))
+    tex = m.get("textura", "ninguna")
+    if tex in ("madera", "granito", "marmol"):
+        MATS[m["id"]] = bu.material(m["id"], (1, 1, 1), metal, asp, imagen=textura(tex, color), alfa=alfa)
+    else:
+        MATS[m["id"]] = bu.material(m["id"], color, metal, asp, alfa=alfa)
+GRIS = bu.material("por_defecto", (0.8, 0.8, 0.8), 0, 0.5)
+CROMO = MATS.get("cromo") or bu.material("cromo_aureo", (0.95, 0.95, 0.97), 0.9, 0.15)
+INTERIOR = bu.material("interior_aureo", (0.88, 0.88, 0.86), 0, 0.6)
+
+
+def mat(p, defecto=None):
+    return MATS.get(p.get("material")) or defecto or GRIS
+
+
+def uv(p):
+    m = next((x for x in PLAN.get("materiales", []) if x["id"] == p.get("material")), None)
+    return 1.0 if m and m.get("textura", "ninguna") != "ninguna" else None
+
+
+# ---------------- tipos de pieza ----------------
+def t_panel(p, bisel=0.0015):
+    return bu.caja(p["id"], *rangos(p), mat(p), bisel, uv(p))
+
+
+def t_cubierta(p):
+    return t_panel(p, 0.003)
+
+
+def t_carcasa(p):
+    """Caja abierta al frente: costados, techo, piso y fondo delgado, con el espesor del plan."""
+    (x0, x1), (y0, y1), (z0, z1) = rangos(p)
+    e = max(0.012, (p.get("espesor") or 1.8) / 100)
+    m, u = mat(p), uv(p)
+    partes = [
+        bu.caja(p["id"] + "_izq", (x0, x0 + e), (y0, y1), (z0, z1), m, 0.001, u),
+        bu.caja(p["id"] + "_der", (x1 - e, x1), (y0, y1), (z0, z1), m, 0.001, u),
+        bu.caja(p["id"] + "_techo", (x0 + e, x1 - e), (y0, y1), (z1 - e, z1), m, 0.001, u),
+        bu.caja(p["id"] + "_piso", (x0 + e, x1 - e), (y0, y1), (z0, z0 + e), m, 0.001, u),
+        bu.caja(p["id"] + "_fondo", (x0 + e, x1 - e), (y1 - 0.006, y1), (z0 + e, z1 - e), INTERIOR),
+    ]
+    return bu.unir(p["id"], partes)
+
+
+def t_puerta(p):
+    (x0, x1), (y0, y1), (z0, z1) = rangos(p)
+    if p.get("forma") == "vidrio":
+        marco = 0.06 if min(x1 - x0, z1 - z0) > 0.25 else 0.035
+        m = mat(p)
+        partes = [bu.caja(p["id"] + "_m1", (x0, x0 + marco), (y0, y1), (z0, z1), m, 0.0015),
+                  bu.caja(p["id"] + "_m2", (x1 - marco, x1), (y0, y1), (z0, z1), m, 0.0015),
+                  bu.caja(p["id"] + "_m3", (x0 + marco, x1 - marco), (y0, y1), (z0, z0 + marco), m, 0.0015),
+                  bu.caja(p["id"] + "_m4", (x0 + marco, x1 - marco), (y0, y1), (z1 - marco, z1), m, 0.0015)]
+        vid = MATS.get("vidrio") or bu.material("vidrio_aureo", (0.85, 0.92, 0.95), 0, 0.05, alfa=0.28)
+        partes.append(bu.caja(p["id"] + "_vidrio", (x0 + marco, x1 - marco), ((y0 + y1) / 2 - 0.002, (y0 + y1) / 2 + 0.002),
+                              (z0 + marco, z1 - marco), vid))
+        return bu.unir(p["id"], partes)
+    return bu.caja(p["id"], (x0, x1), (y0, y1), (z0, z1), mat(p), 0.0025, uv(p))
+
+
+def t_cajon(p):
+    (x0, x1), (y0, y1), (z0, z1) = rangos(p)
+    ef = min(0.02, (y1 - y0) / 3)
+    e = 0.012
+    xi0, xi1 = x0 + 0.015, x1 - 0.015
+    zi0, zi1 = z0 + 0.02, max(z0 + 0.05, z1 - 0.03)
+    yi1 = y1 - 0.005
+    return bu.unir(p["id"], [
+        bu.caja(p["id"] + "_frente", (x0, x1), (y0, y0 + ef), (z0, z1), mat(p), 0.0025, uv(p)),
+        bu.caja(p["id"] + "_piso", (xi0, xi1), (y0 + ef, yi1), (zi0, zi0 + e), INTERIOR),
+        bu.caja(p["id"] + "_c1", (xi0, xi0 + e), (y0 + ef, yi1), (zi0, zi1), INTERIOR),
+        bu.caja(p["id"] + "_c2", (xi1 - e, xi1), (y0 + ef, yi1), (zi0, zi1), INTERIOR),
+        bu.caja(p["id"] + "_atras", (xi0, xi1), (yi1 - e, yi1), (zi0, zi1), INTERIOR),
+    ])
+
+
+def t_repisa(p):
+    return bu.caja(p["id"], *rangos(p), mat(p, INTERIOR), 0.001, uv(p))
+
+
+def t_rejilla(p):
+    """Repisa de alambre (la del refrigerador): marco y varillas a lo largo del fondo."""
+    (x0, x1), (y0, y1), (z0, z1) = rangos(p)
+    z = (z0 + z1) / 2
+    r = 0.0028
+    m = mat(p, CROMO)
+    partes = [bu.varilla("a", (x0, y0, z), (x1, y0, z), r * 1.4, m), bu.varilla("b", (x0, y1, z), (x1, y1, z), r * 1.4, m),
+              bu.varilla("c", (x0, y0, z), (x0, y1, z), r * 1.4, m), bu.varilla("d", (x1, y0, z), (x1, y1, z), r * 1.4, m)]
+    n = max(3, int((x1 - x0) / 0.025))
+    for i in range(1, n):
+        xx = x0 + (x1 - x0) * i / n
+        partes.append(bu.varilla(f"v{i}", (xx, y0, z), (xx, y1, z), r, m, 8))
+    return bu.unir(p["id"], partes)
+
+
+def cilindro_en(nombre, x, y, z, m, eje="z", r_abajo=None, lados=32):
+    (x0, x1), (y0, y1), (z0, z1) = x, y, z
+    c = Vector(((x0 + x1) / 2, (y0 + y1) / 2, (z0 + z1) / 2))
+    if eje == "z":
+        r, largo, rot = min(x1 - x0, y1 - y0) / 2, z1 - z0, (0, 0, 0)
+    elif eje == "x":
+        r, largo, rot = min(y1 - y0, z1 - z0) / 2, x1 - x0, (0, math.pi / 2, 0)
+    else:
+        r, largo, rot = min(x1 - x0, z1 - z0) / 2, y1 - y0, (math.pi / 2, 0, 0)
+    if r_abajo is not None:
+        bpy.ops.mesh.primitive_cone_add(radius1=r * r_abajo, radius2=r, depth=largo, vertices=lados, location=c, rotation=rot)
+    else:
+        bpy.ops.mesh.primitive_cylinder_add(radius=r, depth=largo, vertices=lados, location=c, rotation=rot)
+    o = bpy.context.active_object
+    o.name = nombre
+    o.data.materials.append(m)
+    return o
+
+
+def eje_largo(p):
+    d = {"x": p["ancho"], "y": p["fondo"], "z": p["alto"]}
+    return max(d, key=d.get)
+
+
+def t_pata(p):
+    forma = p.get("forma") or "cilindro"
+    if forma == "cuadrada":
+        return bu.caja(p["id"], *rangos(p), mat(p), 0.001, uv(p))
+    return cilindro_en(p["id"], *rangos(p), mat(p), "z", 0.65 if forma == "conica" else None)
+
+
+def t_cilindro(p):
+    return cilindro_en(p["id"], *rangos(p), mat(p), eje_largo(p))
+
+
+def t_tirador(p):
+    """Tirador en su caja: barra con dos soportes hacia la cara de atrás (la puerta), pomo o perfil."""
+    (x0, x1), (y0, y1), (z0, z1) = rangos(p)
+    m = mat(p, CROMO)
+    forma = p.get("forma") or "barra"
+    if forma == "perfil":
+        return bu.caja(p["id"], (x0, x1), (y0, y1), (z0, z1), m, 0.001)
+    if forma == "pomo":
+        c = ((x0 + x1) / 2, y0 + (y1 - y0) * 0.35, (z0 + z1) / 2)
+        r = min(x1 - x0, z1 - z0) / 2
+        bpy.ops.mesh.primitive_uv_sphere_add(radius=r, location=c, segments=24, ring_count=12)
+        bola = bpy.context.active_object
+        bola.data.materials.append(m)
+        tallo = bu.varilla("tallo", (c[0], c[1], c[2]), (c[0], y1, c[2]), r * 0.35, m, 12)
+        return bu.unir(p["id"], [bola, tallo])
+    vertical = (z1 - z0) >= (x1 - x0)
+    largo = (z1 - z0) if vertical else (x1 - x0)
+    r = max(0.004, min(0.012, min((x1 - x0) if vertical else (z1 - z0), y1 - y0) / 2.2))
+    yb = y0 + r
+    cx, cz = (x0 + x1) / 2, (z0 + z1) / 2
+    if vertical:
+        a, b = (cx, yb, z0), (cx, yb, z1)
+        s1, s2 = (cx, yb, z0 + largo * 0.12), (cx, yb, z1 - largo * 0.12)
+    else:
+        a, b = (x0, yb, cz), (x1, yb, cz)
+        s1, s2 = (x0 + largo * 0.12, yb, cz), (x1 - largo * 0.12, yb, cz)
+    partes = [bu.varilla("barra", a, b, r, m, 16)]
+    for s in (s1, s2):
+        partes.append(bu.varilla("soporte", s, (s[0], y1, s[2]), r * 0.7, m, 10))
+    return bu.unir(p["id"], partes)
+
+
+def t_vidrio(p):
+    vid = mat(p) if p.get("material") in MATS else (MATS.get("vidrio") or bu.material("vidrio_aureo", (0.85, 0.92, 0.95), 0, 0.05, alfa=0.28))
+    return bu.caja(p["id"], *rangos(p), vid)
+
+
+def t_cubeta(p):
+    return bu.cubeta(p["id"], *rangos(p), mat(p, CROMO), 0.03)
+
+
+def t_llave(p):
+    """Llave cuello de cisne en su caja (la del mueble de cocina): base atrás al centro, la salida hacia el frente."""
+    (x0, x1), (y0, y1), (z0, z1) = rangos(p)
+    m = mat(p, CROMO)
+    h = z1 - z0
+    lx, ly = (x0 + x1) / 2, y1 - min(0.03, (y1 - y0) * 0.15)
+    alcance = max(0.06, (y1 - y0) * 0.8)
+    r = max(0.008, min(0.02, (x1 - x0) / 4))
+    piezas = [bu.varilla("base", (lx, ly, z0), (lx, ly, z0 + h * 0.05), r * 1.6, m, 32),
+              bu.varilla("cuerpo", (lx, ly, z0 + h * 0.05), (lx, ly, z0 + h * 0.55), r, m, 32)]
+    cuello = [(lx, ly, z0 + h * 0.5), (lx, ly, z0 + h * 0.8), (lx, ly - alcance * 0.2, z0 + h * 0.96),
+              (lx, ly - alcance * 0.6, z0 + h), (lx, ly - alcance * 0.92, z0 + h * 0.86), (lx, ly - alcance, z0 + h * 0.72)]
+    piezas.append(bu.tubo("cuello", [Vector(c) for c in cuello], r * 0.65, m, 24))
+    piezas.append(bu.varilla("palanca", (lx + r, ly, z0 + h * 0.4), (lx + r * 2.6, ly, z0 + h * 0.62), r * 0.3, m, 12))
+    return bu.unir(p["id"], piezas)
+
+
+def t_cojin(p):
+    (x0, x1), (y0, y1), (z0, z1) = rangos(p)
+    o = bu.caja(p["id"], (x0, x1), (y0, y1), (z0, z1), mat(p))
+    b = o.modifiers.new("redondeo", "BEVEL")
+    b.width, b.segments, b.limit_method = min(x1 - x0, y1 - y0, z1 - z0) * 0.28, 5, "NONE"
+    bu.seleccionar([o])
+    bpy.ops.object.modifier_apply(modifier=b.name)
+    return o
+
+
+def importar_glb(p):
+    """Pieza de Meshy ya a escala exacta (base en 0, centrada): se asienta en el centro-abajo de su caja."""
+    antes = set(bpy.data.objects)
+    bpy.ops.import_scene.gltf(filepath=p["glb"])
+    nuevos = [o for o in bpy.data.objects if o not in antes]
+    raiz = bu.vacio(p["id"])
+    for o in nuevos:
+        if o.parent not in nuevos:
+            bu.emparentar(o, raiz)
+    if p.get("rotar"):        # la misma pieza de Meshy puesta de otro modo (una manilla vertical usada en horizontal)
+        raiz.rotation_euler.y = math.radians(p["rotar"])
+    bpy.context.view_layer.update()
+    pts = [o.matrix_world @ Vector(c) for o in nuevos if o.type == "MESH" for c in o.bound_box]
+    lo = Vector((min(q.x for q in pts), min(q.y for q in pts), min(q.z for q in pts)))
+    hi = Vector((max(q.x for q in pts), max(q.y for q in pts), max(q.z for q in pts)))
+    (x0, x1), (y0, y1), (z0, z1) = rangos(p)
+    destino = Vector(((x0 + x1) / 2, (y0 + y1) / 2, z0))
+    origen = Vector(((lo.x + hi.x) / 2, (lo.y + hi.y) / 2, lo.z))
+    raiz.location = destino - origen
+    return raiz
+
+
+def t_organica(p):
+    if p.get("glb") and Path(p["glb"]).exists():
+        return importar_glb(p)
+    # sin Meshy (modo IA + Blender, o una pieza que falló): una aproximación con geometría
+    forma = p.get("forma") or "caja"
+    if forma == "cuello_cisne":
+        return t_llave(p)
+    if forma in ("barra", "pomo", "perfil"):
+        return t_tirador(p)
+    if forma in ("cilindro", "conica"):
+        return cilindro_en(p["id"], *rangos(p), mat(p), eje_largo(p), 0.65 if forma == "conica" else None)
+    if forma == "cojin":
+        return t_cojin(p)
+    return bu.caja(p["id"], *rangos(p), mat(p), 0.004, uv(p))
+
+
+TIPOS = {"panel": t_panel, "cubierta": t_cubierta, "carcasa": t_carcasa, "puerta": t_puerta, "cajon": t_cajon,
+         "repisa": t_repisa, "rejilla": t_rejilla, "pata": t_pata, "cilindro": t_cilindro, "tirador": t_tirador,
+         "vidrio": t_vidrio, "cubeta": t_cubeta, "llave": t_llave, "cojin": t_cojin, "organica": t_organica}
+
+# ---------------- armar ----------------
+objs, raices, avisos = {}, {}, []
+for p in PLAN["piezas"]:
+    f = TIPOS.get(p["tipo"])
+    if not f:
+        avisos.append(f"{p['id']}: tipo desconocido «{p['tipo']}», se omitió")
+        continue
+    try:
+        objs[p["id"]] = f(p)
+        objs[p["id"]].name = p["id"]
+    except Exception as e:  # una pieza rota no tumba el mueble entero
+        avisos.append(f"{p['id']}: {e}")
+
+# la cubierta se cala donde va una cubeta (la cubeta se hunde en ella)
+for c in [p for p in PLAN["piezas"] if p["tipo"] == "cubeta" and p["id"] in objs]:
+    (cx0, cx1), (cy0, cy1), (cz0, cz1) = rangos(c)
+    for t in [p for p in PLAN["piezas"] if p["tipo"] == "cubierta" and p["id"] in objs]:
+        (tx0, tx1), (ty0, ty1), (tz0, tz1) = rangos(t)
+        if cx0 < tx1 and cx1 > tx0 and cy0 < ty1 and cy1 > ty0 and cz1 > tz0 - 0.01:
+            try:
+                bu.restar(objs[t["id"]], bu.caja("calado", (cx0 + 0.004, cx1 - 0.004), (cy0 + 0.004, cy1 - 0.004),
+                                                 (tz0 - 0.05, tz1 + 0.05), GRIS))
+            except Exception as e:
+                avisos.append(f"{t['id']}: no se pudo calar ({e})")
+
+# ---------------- articulaciones ----------------
+ABRE = math.radians(100)
+ABATE = math.radians(80)
+piezas_visor = []
+TEXTOS = {
+    "puerta": ("Abrir", "Cerrar", "abierta", "cerrada"),
+    "cajon": ("Sacar", "Guardar", "afuera", "adentro"),
+    "repisa": ("Sacar", "Poner", "afuera", "puesta"),
+    "rejilla": ("Sacar", "Poner", "afuera", "puesta"),
+}
+for p in PLAN["piezas"]:
+    o = objs.get(p["id"])
+    if not o or not p.get("animar"):
+        continue
+    (x0, x1), (y0, y1), (z0, z1) = rangos(p)
+    tipo = p["tipo"]
+    if tipo == "puerta":
+        bis = p.get("bisagra") or "izquierda"
+        if bis == "izquierda":
+            piv, ruta, i, fin_val = (x0, y1, z0), "rotation_euler", 2, -ABRE
+        elif bis == "derecha":
+            piv, ruta, i, fin_val = (x1, y1, z0), "rotation_euler", 2, ABRE
+        elif bis == "abajo":
+            piv, ruta, i, fin_val = (x0, y1, z0), "rotation_euler", 0, ABATE
+        elif bis == "arriba":
+            piv, ruta, i, fin_val = (x0, y1, z1), "rotation_euler", 0, -ABATE
+        else:
+            continue
+        clip, fin = f"abrir_{p['id']}", 30
+    elif tipo in ("cajon", "repisa", "rejilla"):
+        piv, ruta, i = (0, 0, 0), "location", 1
+        fin_val = -(y1 - y0) * (0.75 if tipo == "cajon" else 0.6)
+        clip, fin = f"sacar_{p['id']}", 24
+    else:
+        continue
+    raiz = bu.vacio(f"articulacion_{p['id']}", piv)
+    bu.emparentar(o, raiz)
+    bu.accion(raiz, clip, ruta, i, [(0, 0), (fin, fin_val)])
+    raices[p["id"]] = raiz
+    si, no, on, off = TEXTOS[tipo if tipo in TEXTOS else "repisa"]
+    piezas_visor.append({"id": p["id"], "clip": clip, "fin": fin, "si": si, "no": no, "titulo": p.get("nombre") or p["id"],
+                         "on": on, "off": off, **({"requiere": p["requiere"]} if p.get("requiere") else {})})
+
+# lo que va montado en otra pieza (un tirador en su puerta) se mueve con ella
+for p in PLAN["piezas"]:
+    o = objs.get(p["id"])
+    padre = p.get("padre")
+    if o and padre and padre != p["id"] and (padre in raices or padre in objs):
+        destino = raices.get(padre) or objs[padre]
+        hijo = raices.get(p["id"]) or o
+        bu.emparentar(hijo, destino)
+
+# un «requiere» que apunta a una pieza que no se mueve no sirve: se borra
+ids_mov = {x["id"] for x in piezas_visor}
+for x in piezas_visor:
+    if x.get("requiere") and x["requiere"] not in ids_mov:
+        x.pop("requiere")
+
+escena.frame_start, escena.frame_end = 0, 30
+glb = SALIDA / "modelo.glb"
+bpy.ops.export_scene.gltf(filepath=str(glb), export_format="GLB", export_animations=True, export_animation_mode="ACTIONS",
+                          export_apply=True, export_image_format="JPEG", export_jpeg_quality=86)
+
+# medidas del modelo armado, cerrado
+for r in raices.values():
+    if r.animation_data:
+        r.animation_data.action = None
+    r.rotation_euler = (0, 0, 0)
+    r.location = r.location
+bpy.context.view_layer.update()
+pts = [o.matrix_world @ Vector(c) for o in bpy.data.objects if o.type == "MESH" for c in o.bound_box]
+medido = {}
+if pts:
+    lo = [min(q[i] for q in pts) for i in range(3)]
+    hi = [max(q[i] for q in pts) for i in range(3)]
+    medido = {"ancho": round((hi[0] - lo[0]) * 100, 1), "fondo": round((hi[1] - lo[1]) * 100, 1), "alto": round((hi[2] - lo[2]) * 100, 1)}
+(SALIDA / "piezas.json").write_text(json.dumps(piezas_visor, ensure_ascii=False, indent=1), encoding="utf-8")
+(SALIDA / "medidas.json").write_text(json.dumps({"plan": M, "medido_cm": medido, "avisos": avisos}, ensure_ascii=False, indent=1), encoding="utf-8")
+print(f"[aureo] {glb.name} {glb.stat().st_size / 1e6:.2f} MB · {len(objs)} piezas · {len(piezas_visor)} se mueven · avisos: {len(avisos)}")
+for a in avisos:
+    print("[aureo] aviso:", a)
