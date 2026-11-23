@@ -313,6 +313,9 @@ def planificar(medidas, modo="hibrido", animaciones=True, detalle="medio", promp
             imagenes += "\n- Imagen 3: la vista desde arriba (mide aquí cubetas, llave y lo que va sobre la cubierta)."
     else:
         imagenes = "- No hay foto: diseña el mueble según las indicaciones y la ficha, con proporciones creíbles."
+    medicion = None
+    if foto and tipo in TIPOS_MEDIDOS and (carpeta / "frontal.png").exists():
+        medicion = medir_frente(carpeta / "frontal.png", medidas, log)
     planes, recetas = ejemplos_para(tipo, de_biblioteca)
     texto_ej = ("EJEMPLOS RESUELTOS de este tipo de mueble (planes que quedaron bien; imita su estructura, su nivel de "
                 "detalle y sus convenciones, NO sus medidas ni sus colores):\n" + "\n".join(_compacto(p) for p in planes)) if planes else ""
@@ -326,7 +329,8 @@ def planificar(medidas, modo="hibrido", animaciones=True, detalle="medio", promp
         nota=perfil.get("nota") or "—", modo_texto=MODOS.get(modo, MODOS["hibrido"]),
         animaciones="sí, puertas, cajones y repisas que se sacan" if animaciones else "no",
         detalle=detalle, prompt=prompt or "(ninguna)", imagenes=imagenes, lista=", ".join(categorias.lista()),
-        ficha=fichas.como_texto(ficha) or "(sin ficha)", ejemplos=texto_ej, recetas=texto_rec)
+        ficha=(fichas.como_texto(ficha) or "(sin ficha)") + ("\n\n" + texto_medicion(medicion) if medicion else ""),
+        ejemplos=texto_ej, recetas=texto_rec)
     contenido.append({"type": "input_text", "text": texto})
     if foto:
         contenido.append({"type": "input_image", "image_url": analizar._data_uri(info["entrada"])})
@@ -345,7 +349,10 @@ def planificar(medidas, modo="hibrido", animaciones=True, detalle="medio", promp
     plan = normalizar(plan, medidas, modo)
     plan["modo"], plan["animaciones"], plan["detalle"] = modo, bool(animaciones), detalle
     plan["ficha"] = ficha or None
-    plan.setdefault("supuestos", []).extend(ordenar_repisas(plan["piezas"], ficha))
+    plan["medicion"] = medicion
+    plan.setdefault("supuestos", []).extend(aplicar_medicion(plan, medicion))
+    plan.setdefault("supuestos", []).extend(resolver_choques(plan, medicion))
+    plan.setdefault("supuestos", []).extend(ordenar_repisas(plan["piezas"], ficha, medido=bool(medicion)))
     # la categoría la decide el plan (la visión fue la pista); lo que no está en la tabla de Aureo queda «otro»
     cat = str(plan.get("categoria") or "").strip().lower()
     plan["categoria"] = cat if cat in categorias.CATEGORIAS else perfil["categoria"]
@@ -445,7 +452,9 @@ def normalizar(plan, medidas=None, modo=None):
     for cambio in bisagra_por_manilla(piezas):
         plan.setdefault("supuestos", []).append(cambio)
     plan["piezas"] = piezas
-    plan["supuestos"] = [str(s)[:300] for s in (plan.get("supuestos") or [])][:14]
+    if plan.get("medicion") or any(x["tipo"] == "cajon" for x in piezas):     # también al guardar un plan corregido
+        plan.setdefault("supuestos", []).extend(resolver_choques(plan, plan.get("medicion")))
+    plan["supuestos"] = [str(s)[:300] for s in (plan.get("supuestos") or [])][:16]
     plan["nombre"] = str(plan.get("nombre") or "Mueble")[:80]
     plan["resumen"] = str(plan.get("resumen") or "")[:600]
     return plan
@@ -469,11 +478,15 @@ def bisagra_por_manilla(piezas):
     return cambios
 
 
-def _respuesta(ficha, qid):
-    return next((str(r.get("valor") or "").strip() for r in (ficha or {}).get("respuestas", []) if r.get("id") == qid), "")
+def _respuesta(ficha, qid, confirmada=False):
+    """El valor de una pregunta de la ficha. confirmada: solo si la persona lo dejó (lo que la IA supuso no cuenta)."""
+    r = next((r for r in (ficha or {}).get("respuestas", []) if r.get("id") == qid), None)
+    if not r or (confirmada and not r.get("seguro")):
+        return ""
+    return str(r.get("valor") or "").strip()
 
 
-def ordenar_repisas(piezas, ficha):
+def ordenar_repisas(piezas, ficha, medido=False):
     """Las alturas de las repisas no se le dejan al ojo de la IA: si la ficha da las alturas, se usan tal cual; si dice
     que van a la misma distancia, se reparten parejas en cada columna (entre la de más abajo y la de más arriba).
     Una columna = las repisas o rejillas que se superponen en el ancho. Devuelve qué se hizo, para avisar."""
@@ -490,8 +503,9 @@ def ordenar_repisas(piezas, ficha):
         else:
             columnas.append([x])
     avisos = []
-    alturas = [float(n.replace(",", ".")) for n in re.findall(r"\d+(?:[.,]\d+)?", _respuesta(ficha, "alturas_repisas"))]
-    iguales = _respuesta(ficha, "repisas_iguales").lower().startswith(("s", "y"))
+    alturas = [float(n.replace(",", ".")) for n in re.findall(r"\d+(?:[.,]\d+)?", _respuesta(ficha, "alturas_repisas", True))]
+    # con el frente medido, «a la misma distancia» no pisa la medición (la imagen manda); las alturas escritas sí
+    iguales = not medido and _respuesta(ficha, "repisas_iguales", True).lower().startswith(("s", "y"))
     for col in columnas:
         col.sort(key=lambda q: q["z"])
         if alturas and len(alturas) == len(col):
@@ -504,6 +518,191 @@ def ordenar_repisas(piezas, ficha):
             for i, q in enumerate(col):
                 q["z"] = round(z0 + paso * i, 2)
             avisos.append(f"Repisas de la columna en x = {col[0]['x']:g} cm: repartidas cada {paso:.1f} cm.")
+    return avisos
+
+
+# ---------------- medir el frente (antes de planificar) ----------------
+# La IA que planifica se equivoca al pasar «de arriba hacia abajo» (como se ve la imagen) a z que crece hacia arriba, y
+# al contar nichos por nivel. Por eso, para los muebles de paneles, primero se MIDE el frente en la imagen limpia nivel
+# por nivel, con una pregunta corta y concreta, y el código convierte eso a centímetros y corrige el plan.
+TIPOS_MEDIDOS = ("librero", "closet", "comoda", "otro", "escritorio")
+CONTENIDOS = ["abierto", "puertas", "cajones", "fijo", "zocalo", "otro"]
+ESQUEMA_FRENTE = {
+    "type": "object", "additionalProperties": False, "required": ["niveles", "lateral"],
+    "properties": {
+        "lateral": {"type": "number"},
+        "niveles": {"type": "array", "items": {
+            "type": "object", "additionalProperties": False, "required": ["alto", "contenido", "divisiones", "cantidad"],
+            "properties": {"alto": {"type": "number"}, "contenido": {"type": "string", "enum": CONTENIDOS},
+                           "divisiones": {"type": "array", "items": {"type": "number"}}, "cantidad": {"type": "integer"}}}},
+    },
+}
+INSTRUCCION_FRENTE = """Esta es la vista frontal limpia de un mueble ({ancho} cm de ancho x {alto} cm de alto), con su proporción real.
+Mide su FRENTE por niveles horizontales, de ARRIBA hacia ABAJO, como se ve la imagen (el primer nivel es el de más arriba).
+Un nivel es una franja de lado a lado entre dos tableros horizontales (repisas, techo, piso) o un bloque de puertas o de
+cajones. Para cada nivel:
+- "alto": su alto como fracción del alto TOTAL del mueble (todos los niveles suman 1, incluidos zócalo y techo).
+- "contenido": abierto (nichos o repisa abierta), puertas, cajones, fijo (un frente o panel ciego), zocalo.
+- "divisiones": las divisiones VERTICALES que hay DENTRO de ese nivel, como fracción del ancho total desde el borde
+  izquierdo (0) al derecho (1), sin contar los costados exteriores. Un nivel con 3 nichos tiene 2 divisiones; uno con 2
+  nichos, 1; uno sin divisiones, []. Cuenta los nichos de CADA nivel por separado, mirando con cuidado: muchos muebles
+  alternan (2, 3, 2, 3) y cada nivel tiene sus propias divisiones en otras posiciones.
+- "cantidad": puertas o cajones de ese nivel (0 si es abierto).
+"lateral": el grosor de los costados como fracción del ancho total.
+Revisa al final: la suma de "alto" es 1 y el número de nichos de cada nivel es el que se ve."""
+
+
+def medir_frente(frontal: Path, medidas, log=print):
+    """Los niveles del frente medidos en la imagen limpia, ya convertidos a cm con z desde el piso. None si falla."""
+    log("La IA está midiendo el frente nivel por nivel (alturas y divisiones)…")
+    clave = config.exigir(config.OPENAI_API_KEY, "OPENAI_API_KEY")
+    cuerpo = {"model": config.var("AUREO_MODELO_PLAN", "gpt-5.4"),
+              "input": [{"role": "user", "content": [
+                  {"type": "input_text", "text": INSTRUCCION_FRENTE.format(ancho=medidas["ancho"], alto=medidas["alto"])},
+                  {"type": "input_image", "image_url": analizar._data_uri(frontal)}]}],
+              "text": {"format": {"type": "json_schema", "name": "frente", "schema": ESQUEMA_FRENTE, "strict": True}}}
+    try:
+        resp = net.post_json(f"{config.OPENAI_BASE}/responses", cuerpo, {"Authorization": f"Bearer {clave}"}, timeout=300)
+        d = json.loads(analizar._texto_de_respuesta(resp))
+    except Exception as e:
+        log(f"No se pudo medir el frente ({e}); se planifica sin la medición.")
+        return None
+    niveles = [n for n in d.get("niveles") or [] if _num(n.get("alto")) > 0]
+    total = sum(_num(n["alto"]) for n in niveles)
+    if not niveles or total <= 0:
+        return None
+    A, H = medidas["ancho"], medidas["alto"]
+    z = H
+    salida = []
+    for i, n in enumerate(niveles):          # de arriba hacia abajo → z desde el piso
+        alto = H * _num(n["alto"]) / total
+        z1, z0 = z, z - alto
+        divs = sorted(round(min(max(_num(f), 0.02), 0.98) * A, 1) for f in (n.get("divisiones") or []))
+        salida.append({"nivel": i + 1, "z0": round(max(0, z0), 1), "z1": round(z1, 1), "contenido": n.get("contenido") or "otro",
+                       "divisiones_x": divs, "nichos": len(divs) + 1 if n.get("contenido") == "abierto" else 0,
+                       "cantidad": int(n.get("cantidad") or 0)})
+        z = z0
+    return {"niveles": salida, "lateral_cm": round(_num(d.get("lateral")) * A, 1)}
+
+
+def texto_medicion(m):
+    if not m:
+        return ""
+    lineas = ["MEDICIÓN DEL FRENTE (calculada sobre la imagen limpia; MANDA: usa estas alturas y divisiones tal cual).",
+              "Niveles de ARRIBA hacia ABAJO, con z en cm desde el piso:"]
+    for n in m["niveles"]:
+        extra = (f", {n['nichos']} nichos, divisiones verticales en x = {', '.join(f'{x:g}' for x in n['divisiones_x'])} cm"
+                 if n["contenido"] == "abierto" and n["divisiones_x"] else ", sin divisiones" if n["contenido"] == "abierto" else
+                 f", {n['cantidad']} {n['contenido']}" if n["cantidad"] else "")
+        lineas.append(f"- Nivel {n['nivel']}: z {n['z0']:g} a {n['z1']:g} cm, {n['contenido']}{extra}.")
+    lineas.append("Pon un tablero horizontal (repisa o panel) en el límite entre cada nivel, y en cada nivel abierto sus divisiones.")
+    return "\n".join(lineas)
+
+
+def aplicar_medicion(plan, m):
+    """La medición manda sobre lo que la IA haya puesto: los tableros horizontales entre niveles van a esas alturas y cada
+    nivel abierto lleva exactamente sus divisiones medidas. Devuelve qué se corrigió."""
+    if not m:
+        return []
+    piezas = plan["piezas"]
+    avisos = []
+    caja = next((x for x in piezas if x["tipo"] == "carcasa"), None)
+    lat = (caja.get("espesor") or 1.8) if caja else 1.8
+    A = plan["medidas"]["ancho"]
+    x_in0 = (caja["x"] if caja else 0) + lat
+    x_in1 = (caja["x"] + caja["ancho"] if caja else A) - lat
+    horizontales = [x for x in piezas if x["tipo"] in ("repisa", "panel") and x["alto"] <= 3 and x["ancho"] >= (x_in1 - x_in0) * 0.6]
+    usados = set()
+    # 1. un tablero en cada límite entre niveles (el más cercano se lleva a esa altura)
+    for n in m["niveles"][:-1]:
+        z = n["z0"]
+        candidatos = [h for h in horizontales if h["id"] not in usados and abs(h["z"] + h["alto"] / 2 - z) < 12]
+        if candidatos:
+            h = min(candidatos, key=lambda q: abs(q["z"] + q["alto"] / 2 - z))
+            nuevo = round(z - h["alto"] / 2, 1)
+            if abs(nuevo - h["z"]) > 0.4:
+                avisos.append(f"«{h['nombre']}» a {nuevo:g} cm (medido en la imagen).")
+            h["z"] = nuevo
+            usados.add(h["id"])
+    # una repisa en la que se apoyan divisiones es estructural: no se saca (las divisiones quedarían flotando)
+    con_divisiones = [n for n in m["niveles"] if n["contenido"] == "abierto" and n["divisiones_x"]]
+    for h in horizontales:
+        zc = h["z"] + h["alto"] / 2
+        if h.get("animar") and any(abs(zc - n["z0"]) < 3 or abs(zc - n["z1"]) < 3 for n in con_divisiones):
+            h["animar"] = False
+            h["requiere"] = ""
+            avisos.append(f"«{h['nombre']}» queda fija: en ella se apoyan las divisiones.")
+    # 2. las divisiones de cada nivel abierto: se quitan las que puso la IA y se ponen las medidas
+    for n in m["niveles"]:
+        if n["contenido"] != "abierto":
+            continue
+        verticales = [x for x in piezas if x["tipo"] == "panel" and x["ancho"] <= 3 and x["alto"] > 8
+                      and n["z0"] - 2 < x["z"] + x["alto"] / 2 < n["z1"] + 2 and x_in0 + 1 < x["x"] < x_in1 - 1]
+        if len(verticales) == len(n["divisiones_x"]) and all(abs(v["x"] + v["ancho"] / 2 - d) < 3 for v, d in
+                                                              zip(sorted(verticales, key=lambda q: q["x"]), n["divisiones_x"])):
+            continue
+        for v in verticales:
+            piezas.remove(v)
+        abajo = next((h for h in horizontales if abs(h["z"] + h["alto"] - n["z0"]) < 3 or abs(h["z"] + h["alto"] / 2 - n["z0"]) < 3), None)
+        z0 = n["z0"] + (0.9 if abajo else 0)
+        z1 = n["z1"] - (0.9 if n is not m["niveles"][0] else lat)
+        ref = horizontales[0] if horizontales else caja
+        y = ref["y"] if ref else 0
+        fondo = ref["fondo"] if ref else plan["medidas"]["fondo"]
+        mat = (ref or {}).get("material") or (plan["materiales"][0]["id"] if plan.get("materiales") else "")
+        for i, dx in enumerate(n["divisiones_x"]):
+            piezas.append({"id": f"division_n{n['nivel']}_{i + 1}", "nombre": f"División {i + 1} del nivel {n['nivel']} (desde arriba)",
+                           "tipo": "panel", "metodo": "blender", "x": round(dx - 0.9, 1), "y": y, "z": round(z0, 1), "ancho": 1.8,
+                           "fondo": fondo, "alto": round(max(1, z1 - z0), 1), "material": mat, "animar": False, "bisagra": "ninguna",
+                           "padre": "", "requiere": "", "espesor": 0, "forma": "", "igual_a": "", "descripcion": "",
+                           "prompt_imagen": "", "detalle": "medio", "cantidad": 0, "codigo": ""})
+        avisos.append(f"Nivel {n['nivel']} (desde arriba): {len(n['divisiones_x']) + 1} nichos, como se midió en la imagen.")
+    return avisos
+
+
+def _traslapa(a, b, ejes=("x", "z"), minimo=0.3):
+    """¿Las cajas a y b se superponen en esos ejes (al menos «minimo» del lado menor)?"""
+    lado = {"x": "ancho", "y": "fondo", "z": "alto"}
+    for e in ejes:
+        t = min(a[e] + a[lado[e]], b[e] + b[lado[e]]) - max(a[e], b[e])
+        if t <= minimo * min(a[lado[e]], b[lado[e]]):
+            return False
+    return True
+
+
+def resolver_choques(plan, m=None):
+    """Dos frentes no pueden ocupar el mismo lugar. Si un cajón quedó sobre una puerta: va a la franja libre de abajo
+    (un zócalo o un frente fijo medido, de 10 cm o más), que deja de ser panel; si no hay, pasa detrás de la puerta (un
+    cajón interior que la necesita abierta)."""
+    piezas, avisos = plan["piezas"], []
+    puertas = [x for x in piezas if x["tipo"] == "puerta"]
+    cajones = [x for x in piezas if x["tipo"] == "cajon" and x["y"] < 3]
+    chocan = [c for c in cajones if any(_traslapa(c, p) for p in puertas)]
+    if not chocan:
+        return avisos
+    libres = [n for n in (m or {}).get("niveles", []) if n["contenido"] in ("zocalo", "fijo", "cajones") and n["z1"] - n["z0"] >= 10]
+    libre = min(libres, key=lambda n: n["z0"]) if libres else None
+    if libre:
+        z0, z1 = libre["z0"] + (1 if libre["z0"] < 2 else 0.3), libre["z1"] - 0.3
+        for c in chocan:
+            c["z"], c["alto"] = round(z0, 1), round(max(5, z1 - z0), 1)
+        # los paneles de frente que tapaban esa franja ya no van (ahora están los cajones)
+        franja = {"x": chocan[0]["x"], "ancho": sum(c["ancho"] for c in chocan), "z": z0, "alto": z1 - z0}
+        for x in [x for x in piezas if x["tipo"] == "panel" and x["y"] < 3 and x["fondo"] <= 3 and _traslapa(x, franja, minimo=0.5)]:
+            piezas.remove(x)
+        avisos.append(f"Los cajones chocaban con las puertas: van en la franja de abajo (z {z0:g} a {z1:g} cm).")
+    else:
+        for c in chocan:
+            p = next(p for p in puertas if _traslapa(c, p))
+            c["y"] = round(p["y"] + p["fondo"] + 0.5, 1)
+            c["requiere"] = p["id"]
+        avisos.append("Los cajones chocaban con las puertas: quedaron por dentro, detrás de ellas.")
+    # sus manillas se van con ellos
+    for c in chocan:
+        for t in [t for t in piezas if t.get("padre") == c["id"]]:
+            t["z"] = round(c["z"] + c["alto"] / 2 - t["alto"] / 2, 1)
+            if c["y"] > 3:
+                t["y"] = round(c["y"] - t["fondo"], 1)
     return avisos
 
 
