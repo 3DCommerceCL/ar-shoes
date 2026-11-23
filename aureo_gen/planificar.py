@@ -22,7 +22,7 @@ EJEMPLOS = Path(__file__).resolve().parent / "ejemplos"
 
 TIPOS = ["carcasa", "panel", "cubierta", "puerta", "cajon", "repisa", "rejilla", "pata", "cilindro", "tirador", "vidrio",
          "cubeta", "llave", "cojin", "organica", "codigo"]
-FORMAS = ["", "barra", "barra_puntas", "pomo", "perfil", "cilindro", "conica", "cuadrada", "vidrio", "cuello_cisne", "cojin", "caja"]
+FORMAS = ["", "refrigerador", "verdulero", "barra", "barra_puntas", "pomo", "perfil", "cilindro", "conica", "cuadrada", "vidrio", "cuello_cisne", "cojin", "caja"]
 TIPOS_MAT = ["madera", "melamina", "laca", "metal", "cromo", "vidrio", "piedra", "plastico", "tela", "cuero", "espejo"]
 TEXTURAS = ["ninguna", "madera", "granito", "marmol"]
 MESHY_POLY = {"bajo": 6000, "medio": 15000, "alto": 40000}
@@ -103,6 +103,11 @@ CÓMO SE ARMA UN MUEBLE DE PANELES (closet, cómoda, mueble de cocina, velador, 
 - Tiradores: tipo "tirador" (forma barra, pomo o perfil) con "padre" = id de la puerta o cajón que mueven, apoyados en su
   cara del frente (y de -3 a 0). La caja del tirador es la barra completa (una barra vertical: ancho ~1,5, alto 10-30).
 - Zócalo, cubierta (tipo "cubierta"), divisiones y travesaños: "panel". Patas: "pata" (forma cilindro, conica o cuadrada).
+- REFRIGERADOR: la carcasa con forma "refrigerador" (chapa de acero, forro blanco, rieles bajo cada repisa y patas;
+  "espesor" = pared, unos 3,5 cm), sus puertas con forma "refrigerador" (unos 5 cm de grueso en y = 0 a 5: frente de acero,
+  forro, burlete y "cantidad" = balcones en la contrapuerta; los balcones NUNCA van como piezas aparte), las repisas como "rejilla" (malla metálica) que se sacan, el
+  cajón verdulero como "cajon" con forma "verdulero" y una tapa de "vidrio" fija sobre él, y la manilla vertical como
+  "tirador" barra en el lado contrario a la bisagra. Las puertas cubren el frente entero, una sobre otra.
 - Tiradores de barra con puntas negras (como los de la foto de ejemplo): forma "barra_puntas".
 - Cubeta de lavaplatos: "cubeta" (abierta arriba), una sola pieza con "cantidad" = número de cubetas (se arman lado a lado
   bajo un borde de acero, con desagüe y cañería hacia el muro): su borde arriba a ras de la cubierta y su profundidad real (15 a 20 cm),
@@ -413,6 +418,12 @@ def normalizar(plan, medidas=None, modo=None):
             delante = [d for d in puertas if d["x"] <= cx <= d["x"] + d["ancho"] and d["z"] <= cz <= d["z"] + d["alto"] and d["y"] <= q["y"]]
             if delante:
                 q["requiere"] = delante[0]["id"]
+    # los balcones de una puerta de refrigerador van dentro de la puerta (cantidad): una pieza «balcón» suelta se descarta
+    if any(x["tipo"] == "puerta" and x["forma"] == "refrigerador" and x["cantidad"] for x in piezas):
+        sueltos = [x for x in piezas if x["tipo"] != "puerta" and "balc" in (x["id"] + " " + x["nombre"]).lower()]
+        for x in sueltos:
+            plan.setdefault("supuestos", []).append(f"«{x['nombre']}» se quitó: los balcones ya van en la puerta.")
+        piezas = [x for x in piezas if x not in sueltos]
     for cambio in bisagra_por_manilla(piezas):
         plan.setdefault("supuestos", []).append(cambio)
     plan["piezas"] = piezas

@@ -105,6 +105,10 @@ GRIS = bu.material("por_defecto", (0.8, 0.8, 0.8), 0, 0.5)
 NEGRO = MATS.get("negro") or bu.material("negro_aureo", (0.03, 0.03, 0.03), 0, 0.4)
 PVC = bu.material("pvc_aureo", (0.55, 0.56, 0.58), 0, 0.5)
 OSCURO = bu.material("desague_aureo", (0.15, 0.15, 0.16), 0.6, 0.4)
+FORRO = bu.material("forro_blanco_aureo", (0.93, 0.94, 0.95), 0, 0.45)
+GOMA = bu.material("burlete_aureo", (0.12, 0.12, 0.13), 0, 0.75)
+PLAST = bu.material("plastico_aureo", (0.95, 0.96, 0.97), 0, 0.3)
+GRIS_OSC = bu.material("gris_aureo", (0.35, 0.36, 0.38), 0.6, 0.4)
 CROMO = MATS.get("cromo") or bu.material("cromo_aureo", (0.95, 0.95, 0.97), 0.9, 0.15)
 INTERIOR = bu.material("interior_aureo", (0.88, 0.88, 0.86), 0, 0.6)
 
@@ -127,8 +131,42 @@ def t_cubierta(p):
     return t_panel(p, 0.003)
 
 
+def t_carcasa_refrigerador(p):
+    """El cuerpo del refrigerador hecho a mano: chapa de acero por fuera, forro blanco por dentro (el espesor de pared que
+    se ve en el canto), espalda gris, rieles donde apoya cada repisa o rejilla y cada cajón, y cuatro patas."""
+    (x0, x1), (y0, y1), (z0, z1) = rangos(p)
+    m = mat(p)
+    e = 0.006
+    pared = max(0.02, (p.get("espesor") or 3.5) / 100)
+    patas = 0.02 if z0 < 0.005 else 0
+    zb = z0 + patas
+    ix0, ix1, iy1, izb, izt = x0 + pared, x1 - pared, y1 - pared, zb + pared, z1 - pared
+    partes = [
+        bu.caja("lado_izq", (x0, x0 + e), (y0, y1), (zb, z1), m, 0.003), bu.caja("lado_der", (x1 - e, x1), (y0, y1), (zb, z1), m, 0.003),
+        bu.caja("techo", (x0, x1), (y0, y1), (z1 - e, z1), m, 0.003), bu.caja("base", (x0, x1), (y0, y1), (zb, zb + e), m),
+        bu.caja("espalda", (x0, x1), (y1 - e, y1), (zb, z1), GRIS_OSC),
+        bu.caja("forro_izq", (x0 + e, ix0), (y0, iy1), (izb, izt), FORRO, 0.004), bu.caja("forro_der", (ix1, x1 - e), (y0, iy1), (izb, izt), FORRO, 0.004),
+        bu.caja("forro_techo", (ix0, ix1), (y0, iy1), (izt, z1 - e), FORRO, 0.004), bu.caja("forro_piso", (ix0, ix1), (y0, iy1), (zb + e, izb), FORRO, 0.004),
+        bu.caja("forro_fondo", (ix0, ix1), (iy1, y1 - e), (izb, izt), FORRO),
+    ]
+    for q in PLAN["piezas"]:          # rieles: a cada lado, bajo cada repisa, rejilla o cajón que está dentro
+        if q["tipo"] in ("repisa", "rejilla", "cajon") and x0 <= X(q["x"] + q["ancho"] / 2) <= x1 and zb < Z(q["z"]) < z1:
+            zz = Z(q["z"])
+            for xs in ((ix0, ix0 + 0.012), (ix1 - 0.012, ix1)):
+                partes.append(bu.caja("riel", xs, (y0 + 0.03, iy1 - 0.02), (zz - 0.012, zz - 0.004), FORRO))
+    if patas:
+        for px in (x0 + 0.05, x1 - 0.05):
+            for py in (y0 + 0.05, y1 - 0.05):
+                bpy.ops.mesh.primitive_cylinder_add(radius=0.018, depth=patas, location=(px, py, z0 + patas / 2))
+                bpy.context.active_object.data.materials.append(NEGRO)
+                partes.append(bpy.context.active_object)
+    return bu.unir(p["id"], partes)
+
+
 def t_carcasa(p):
     """Caja abierta al frente: costados, techo, piso y fondo delgado, con el espesor del plan."""
+    if p.get("forma") == "refrigerador":
+        return t_carcasa_refrigerador(p)
     (x0, x1), (y0, y1), (z0, z1) = rangos(p)
     e = max(0.012, (p.get("espesor") or 1.8) / 100)
     m, u = mat(p), uv(p)
@@ -142,7 +180,29 @@ def t_carcasa(p):
     return bu.unir(p["id"], partes)
 
 
+def t_puerta_refrigerador(p):
+    """La puerta del refrigerador hecho a mano: frente de acero, marco, forro blanco, burlete de goma (un marco, no un
+    panel) y balcones por dentro (cantidad). La caja es la puerta (unos 5 cm); los balcones entran al cuerpo."""
+    (x0, x1), (y0, y1), (z0, z1) = rangos(p)
+    m, e = mat(p), 0.006
+    partes = [bu.caja("frente", (x0, x1), (y0, y0 + e), (z0, z1), m, 0.004),
+              bu.caja("marco", (x0 + 0.002, x1 - 0.002), (y0 + e, y1 - 0.012), (z0 + 0.002, z1 - 0.002), m, 0.003),
+              bu.caja("forro", (x0 + 0.03, x1 - 0.03), (y1 - 0.012, y1 - 0.004), (z0 + 0.03, z1 - 0.03), FORRO, 0.004)]
+    bz0, bz1, bx0, bx1, g = z0 + 0.012, z1 - 0.012, x0 + 0.012, x1 - 0.012, 0.014
+    yb = (y1 - 0.006, y1 - 0.001)
+    partes += [bu.caja("burlete", (bx0, bx1), yb, (bz0, bz0 + g), GOMA, 0.002), bu.caja("burlete", (bx0, bx1), yb, (bz1 - g, bz1), GOMA, 0.002),
+               bu.caja("burlete", (bx0, bx0 + g), yb, (bz0, bz1), GOMA, 0.002), bu.caja("burlete", (bx1 - g, bx1), yb, (bz0, bz1), GOMA, 0.002)]
+    n = max(0, min(5, int(p.get("cantidad") or 0)))
+    for i in range(n):
+        zb = z0 + (z1 - z0) * (i + 0.6) / (n + 0.4)
+        partes.append(bu.caja("balcon_fondo", (x0 + 0.05, x1 - 0.05), (y1 - 0.004, y1 + 0.08), (zb, zb + 0.006), FORRO))
+        partes.append(bu.caja("balcon_frente", (x0 + 0.05, x1 - 0.05), (y1 + 0.074, y1 + 0.08), (zb, zb + 0.07), PLAST, 0.002))
+    return bu.unir(p["id"], partes)
+
+
 def t_puerta(p):
+    if p.get("forma") == "refrigerador":
+        return t_puerta_refrigerador(p)
     (x0, x1), (y0, y1), (z0, z1) = rangos(p)
     if p.get("forma") == "vidrio":
         marco = 0.06 if min(x1 - x0, z1 - z0) > 0.25 else 0.035
@@ -158,7 +218,21 @@ def t_puerta(p):
     return bu.caja(p["id"], (x0, x1), (y0, y1), (z0, z1), mat(p), 0.0025, uv(p))
 
 
+def t_cajon_verdulero(p):
+    (x0, x1), (y0, y1), (z0, z1) = rangos(p)
+    m = mat(p, PLAST) if p.get("material") in MATS else PLAST
+    alto, e = z1 - z0, 0.006
+    cx = (x0 + x1) / 2
+    return bu.unir(p["id"], [
+        bu.caja("piso", (x0, x1), (y0, y1), (z0, z0 + e), m), bu.caja("frente", (x0, x1), (y0, y0 + 0.008), (z0, z1), m, 0.003),
+        bu.caja("atras", (x0, x1), (y1 - e, y1), (z0, z0 + alto * 0.85), m), bu.caja("izq", (x0, x0 + e), (y0, y1), (z0, z0 + alto * 0.85), m),
+        bu.caja("der", (x1 - e, x1), (y0, y1), (z0, z0 + alto * 0.85), m),
+        bu.caja("tirador", (cx - min(0.12, (x1 - x0) * 0.25), cx + min(0.12, (x1 - x0) * 0.25)), (y0 - 0.02, y0), (z1 - 0.03, z1 - 0.012), m, 0.004)])
+
+
 def t_cajon(p):
+    if p.get("forma") == "verdulero":
+        return t_cajon_verdulero(p)
     (x0, x1), (y0, y1), (z0, z1) = rangos(p)
     ef = min(0.02, (y1 - y0) / 3)
     e = 0.012
@@ -179,18 +253,25 @@ def t_repisa(p):
 
 
 def t_rejilla(p):
-    """Repisa de alambre (la del refrigerador): marco y varillas a lo largo del fondo."""
+    """Repisa de malla metálica (la del refrigerador a mano): marco, varillas de fondo a frente, dos travesaños abajo,
+    baranda al frente y sus topes."""
     (x0, x1), (y0, y1), (z0, z1) = rangos(p)
-    z = (z0 + z1) / 2
-    r = 0.0028
+    z = z0 + 0.004
+    r = 0.0035
     m = mat(p, CROMO)
-    partes = [bu.varilla("a", (x0, y0, z), (x1, y0, z), r * 1.4, m), bu.varilla("b", (x0, y1, z), (x1, y1, z), r * 1.4, m),
-              bu.varilla("c", (x0, y0, z), (x0, y1, z), r * 1.4, m), bu.varilla("d", (x1, y0, z), (x1, y1, z), r * 1.4, m)]
-    n = max(3, int((x1 - x0) / 0.025))
+    v = [bu.varilla("marco_f", (x0, y0, z), (x1, y0, z), r, m), bu.varilla("marco_t", (x0, y1, z), (x1, y1, z), r, m),
+         bu.varilla("marco_i", (x0, y0, z), (x0, y1, z), r, m), bu.varilla("marco_d", (x1, y0, z), (x1, y1, z), r, m),
+         bu.varilla("baranda", (x0, y0, z + 0.025), (x1, y0, z + 0.025), r, m)]
+    n = max(8, int((x1 - x0) / 0.026))
     for i in range(1, n):
         xx = x0 + (x1 - x0) * i / n
-        partes.append(bu.varilla(f"v{i}", (xx, y0, z), (xx, y1, z), r, m, 8))
-    return bu.unir(p["id"], partes)
+        v.append(bu.varilla(f"v{i}", (xx, y0, z), (xx, y1, z), 0.0022, m, 8))
+    for k in (1, 2):
+        yy = y0 + (y1 - y0) * k / 3
+        v.append(bu.varilla(f"t{k}", (x0, yy, z - 0.003), (x1, yy, z - 0.003), 0.0025, m, 8))
+    for xx in (x0, x1):
+        v.append(bu.varilla("tope", (xx, y0, z), (xx, y0, z + 0.025), r, m))
+    return bu.unir(p["id"], v)
 
 
 def cilindro_en(nombre, x, y, z, m, eje="z", r_abajo=None, lados=32):
