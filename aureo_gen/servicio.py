@@ -37,6 +37,7 @@ from urllib.parse import parse_qs, urlparse
 
 from generator import config
 
+from . import fichas as fi
 from . import piezas as pz
 from . import planificar as pl
 
@@ -49,6 +50,13 @@ ID = re.compile(r"^[a-z0-9-]{6,40}$")
 CANDADO = threading.Lock()
 OBRAS = threading.Semaphore(2)          # construcciones a la vez (Blender y Meshy en paralelo)
 TIPOS_ASSET = ("mueble", "pieza_blender", "pieza_meshy", "importado")
+ENTORNO_BLENDER = {"PATH": os.environ.get("PATH", "/usr/bin:/bin"), "HOME": "/tmp", "LANG": "C.UTF-8", "TMPDIR": "/tmp"}
+
+
+def blender(*args, timeout=900):
+    """Blender con un entorno limpio (sin OPENAI/MESHY/AUREO en el ambiente) y con tope de tiempo."""
+    return subprocess.run([BLENDER, "-b", "--factory-startup", "--python", str(CONSTRUIR), "--", *map(str, args)],
+                          capture_output=True, text=True, timeout=timeout, env=ENTORNO_BLENDER)
 
 
 def ahora():
@@ -76,7 +84,8 @@ def con_archivos(d):
     """Qué imágenes tiene el trabajo, para que la pantalla no pida lo que no existe."""
     c = carpeta(d["id"])
     foto = next(iter(c.glob("foto.*")), None)
-    return d | {"archivos": {"foto": foto.name if foto else "", "frontal": (c / "frontal.png").exists()}}
+    return d | {"archivos": {"foto": foto.name if foto else "", "frontal": (c / "frontal.png").exists(),
+                             "superior": (c / "superior.png").exists()}}
 
 
 def cambiar(id_, **cambios):
@@ -105,6 +114,32 @@ def mensaje_humano(e):
     return t[:400]
 
 
+# ---------------- la ficha (paso 1) ----------------
+def hilo_evaluar(id_):
+    try:
+        d = leer(id_)
+        e = d["entrada"]
+        foto = next(iter(carpeta(id_).glob("foto.*")), None)
+        ficha, info = pl.evaluar_ficha(e["medidas"], e.get("prompt") or "", foto, carpeta(id_), e.get("tiene_grifo"),
+                                       e.get("alto_extra") or 0, log=lambda t: avance(id_, t))
+        cambiar(id_, estado="ficha_lista", ficha=ficha, error=None, costo_usd=round((d.get("costo_usd") or 0) + info["costo_imagen_usd"], 4),
+                informe_ficha=info)
+        avance(id_, f"Ficha lista ({fi.FICHAS[ficha['tipo']]['nombre']}): revísala y confirma.")
+    except Exception as ex:
+        traceback.print_exc()
+        cambiar(id_, estado="fallo", error=mensaje_humano(ex))
+
+
+def planes_biblioteca():
+    """Lo aprendido: los planes de los muebles guardados en la biblioteca, del más nuevo al más viejo."""
+    planes = []
+    for f in sorted(BIBLIOTECA.glob("*/asset.json"), key=lambda x: x.stat().st_mtime, reverse=True):
+        a = json.loads(f.read_text(encoding="utf-8"))
+        if a.get("tipo") == "mueble" and a.get("plan"):
+            planes.append(a["plan"])
+    return planes[:20]
+
+
 # ---------------- planificar ----------------
 def hilo_planificar(id_, prompt_extra=""):
     try:
@@ -119,7 +154,7 @@ def hilo_planificar(id_, prompt_extra=""):
         else:
             plan, info = pl.planificar(e["medidas"], e["modo"], e["animaciones"], e["detalle"], prompt, foto, carpeta(id_),
                                        e.get("tiene_grifo"), e.get("alto_extra") or 0, e.get("categoria") or "",
-                                       log=lambda t: avance(id_, t))
+                                       log=lambda t: avance(id_, t), ficha=d.get("ficha"), de_biblioteca=planes_biblioteca())
         costo = (d.get("costo_usd") or 0) + (info.get("costo_imagen_usd") or 0)
         cambiar(id_, estado="plan_listo", plan=plan, informe=info, costo_usd=round(costo, 4), error=None,
                 nombre=d.get("nombre") or plan.get("nombre"), estimado=pl.costo_estimado(plan))
@@ -225,9 +260,7 @@ def construir(id_):
     salida = trabajo / "resultado"
     if salida.exists():
         shutil.rmtree(salida)
-    r = subprocess.run([BLENDER, "-b", "--factory-startup", "--python", str(CONSTRUIR), "--",
-                        str(trabajo / "plan_construido.json"), str(salida)],
-                       capture_output=True, text=True, timeout=900)
+    r = blender(trabajo / "plan_construido.json", salida)
     lineas = [x for x in (r.stdout + r.stderr).splitlines() if "[aureo]" in x or "Error" in x or "Traceback" in x]
     if r.returncode != 0 or not (salida / "modelo.glb").exists():
         raise RuntimeError("Blender no pudo armar el mueble: " + " · ".join(lineas[-5:])[:400])
@@ -301,8 +334,7 @@ def asset_desde_trabajo(b):
             c = BIBLIOTECA / meta["id"]
             c.mkdir(parents=True)
             (c / "plan.json").write_text(json.dumps(sub, ensure_ascii=False), encoding="utf-8")
-            r = subprocess.run([BLENDER, "-b", "--factory-startup", "--python", str(CONSTRUIR), "--", str(c / "plan.json"), str(c / "tmp")],
-                               capture_output=True, text=True, timeout=300)
+            r = blender(c / "plan.json", c / "tmp", timeout=300)
             if r.returncode != 0 or not (c / "tmp" / "modelo.glb").exists():
                 shutil.rmtree(c, ignore_errors=True)
                 raise RuntimeError("Blender no pudo armar la pieza sola.")
@@ -334,6 +366,7 @@ def asset_importado(b):
 def resumen_asset(a):
     c = BIBLIOTECA / a["id"]
     return {k: a.get(k) for k in ("id", "tipo", "nombre", "categoria", "autor", "creado", "medidas", "descripcion", "origen", "piezas")} | {
+        "modo": (a.get("plan") or {}).get("modo", ""), "ficha": ((a.get("plan") or {}).get("ficha") or {}).get("tipo", ""),
         "miniatura": (c / "miniatura.jpg").exists(), "cerca": (c / "cerca.png").exists(), "parametrico": bool(a.get("plan")),
         "bytes": (c / "modelo.glb").stat().st_size if (c / "modelo.glb").exists() else 0}
 
@@ -357,7 +390,7 @@ def verificar(cuerpo, ts, firma):
     return "" if hmac.compare_digest(esperado, str(firma or "")) else "firma inválida"
 
 
-ARCHIVO_TRABAJO = re.compile(r"^(foto\.(jpg|png|webp)|entrada\.png|frontal\.png|resultado/modelo\.glb|piezas/[a-z0-9_]+(_cerca\.png|\.glb))$")
+ARCHIVO_TRABAJO = re.compile(r"^(foto\.(jpg|png|webp)|entrada\.png|frontal\.png|superior\.png|resultado/modelo\.glb|piezas/[a-z0-9_]+(_cerca\.png|\.glb))$")
 ARCHIVO_ASSET = {"modelo.glb": "model/gltf-binary", "miniatura.jpg": "image/jpeg", "cerca.png": "image/png"}
 TIPOS = {".glb": "model/gltf-binary", ".png": "image/png", ".jpg": "image/jpeg", ".webp": "image/webp"}
 
@@ -410,6 +443,8 @@ class Manejador(BaseHTTPRequestHandler):
         b = self._entrada()
         if b is None:
             return
+        if partes == ["v2", "fichas"] and metodo == "GET":
+            return self._json(200, fi.publicas())
         if partes[:2] == ["v2", "trabajos"]:
             return self._trabajos(metodo, partes[2:], q, b)
         if partes[:2] == ["v2", "biblioteca"]:
@@ -462,7 +497,14 @@ class Manejador(BaseHTTPRequestHandler):
             return self._archivo(ruta, TIPOS[ruta.suffix])
         if metodo != "POST":
             return self._json(404, {"error": "Ruta desconocida."})
-        ocupado = d["estado"] in ("planificando", "construyendo")
+        ocupado = d["estado"] in ("evaluando", "planificando", "construyendo")
+        if accion == "ficha":
+            if ocupado:
+                return self._json(409, {"error": "El trabajo está ocupado: espera a que termine."})
+            ficha = fi.normalizar(b.get("ficha") or {})
+            cambiar(id_, ficha=ficha, estado="planificando", error=None)
+            threading.Thread(target=hilo_planificar, args=(id_,), daemon=True).start()
+            return self._json(200, con_archivos(leer(id_)))
         if accion == "plan":
             if ocupado:
                 return self._json(409, {"error": "El trabajo está ocupado: espera a que termine."})
@@ -547,13 +589,14 @@ def crear_trabajo(b):
             raise ValueError("La foto tiene que ser JPG, PNG o WebP.")
         (c / f"foto.{'jpg' if m.group(1) == 'jpeg' else m.group(1)}").write_bytes(base64.b64decode(m.group(2)))
     d = {"id": id_, "nombre": str(b.get("nombre") or "").strip()[:80], "autor": str(b.get("autor") or "")[:80],
-         "creado": ahora(), "estado": "planificando", "progreso": [], "costo_usd": 0, "plan": None, "error": None,
+         "creado": ahora(), "estado": "planificando" if base_asset or b.get("sin_ficha") else "evaluando", "progreso": [],
+         "costo_usd": 0, "plan": None, "error": None, "ficha": None,
          "entrada": {"medidas": medidas, "modo": modo, "animaciones": bool(b.get("animaciones", True)), "detalle": detalle,
                      "prompt": str(b.get("prompt") or "")[:2000], "tiene_grifo": bool(b.get("tiene_grifo")),
                      "alto_extra": float(b.get("alto_extra") or 0), "categoria": str(b.get("categoria") or "")[:40],
                      "base_asset": base_asset}}
     escribir(d)
-    threading.Thread(target=hilo_planificar, args=(id_,), daemon=True).start()
+    threading.Thread(target=hilo_planificar if d["estado"] == "planificando" else hilo_evaluar, args=(id_,), daemon=True).start()
     return d
 
 
@@ -561,8 +604,8 @@ def reconciliar():
     """Lo que quedó a medias por un reinicio se marca como fallido (con el plan intacto, se puede volver a construir)."""
     for f in TRABAJOS.glob("*/estado.json"):
         d = json.loads(f.read_text(encoding="utf-8"))
-        if d.get("estado") in ("planificando", "construyendo"):
-            d["estado"] = "fallo" if d["estado"] == "planificando" or not d.get("plan") else "plan_listo"
+        if d.get("estado") in ("evaluando", "planificando", "construyendo"):
+            d["estado"] = "plan_listo" if d["estado"] == "construyendo" and d.get("plan") else ("ficha_lista" if d.get("ficha") else "fallo")
             d["error"] = "El servicio se reinició a mitad de camino. Vuelve a intentarlo (lo ya pagado a Meshy se reutiliza)."
             escribir(d)
 

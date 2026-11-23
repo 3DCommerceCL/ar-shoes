@@ -28,6 +28,7 @@ from mathutils import Vector
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 import blender_util as bu  # noqa: E402
+import seguro  # noqa: E402
 
 argv = sys.argv[sys.argv.index("--") + 1:]
 PLAN = json.loads(Path(argv[0]).read_text(encoding="utf-8"))
@@ -67,6 +68,7 @@ def hex_rgb(h):
 
 # ---------------- materiales ----------------
 TEXTURAS = {}
+avisos = []
 
 
 def textura(tipo, color):
@@ -100,6 +102,9 @@ for m in PLAN.get("materiales", []):
     else:
         MATS[m["id"]] = bu.material(m["id"], color, metal, asp, alfa=alfa)
 GRIS = bu.material("por_defecto", (0.8, 0.8, 0.8), 0, 0.5)
+NEGRO = MATS.get("negro") or bu.material("negro_aureo", (0.03, 0.03, 0.03), 0, 0.4)
+PVC = bu.material("pvc_aureo", (0.55, 0.56, 0.58), 0, 0.5)
+OSCURO = bu.material("desague_aureo", (0.15, 0.15, 0.16), 0.6, 0.4)
 CROMO = MATS.get("cromo") or bu.material("cromo_aureo", (0.95, 0.95, 0.97), 0.9, 0.15)
 INTERIOR = bu.material("interior_aureo", (0.88, 0.88, 0.86), 0, 0.6)
 
@@ -228,6 +233,8 @@ def t_tirador(p):
     (x0, x1), (y0, y1), (z0, z1) = rangos(p)
     m = mat(p, CROMO)
     forma = p.get("forma") or "barra"
+    if forma == "barra_puntas":
+        return t_barra_puntas(p, m)
     if forma == "perfil":
         return bu.caja(p["id"], (x0, x1), (y0, y1), (z0, z1), m, 0.001)
     if forma == "pomo":
@@ -255,13 +262,82 @@ def t_tirador(p):
     return bu.unir(p["id"], partes)
 
 
+def t_barra_puntas(p, m):
+    (x0, x1), (y0, y1), (z0, z1) = rangos(p)
+    vertical = (z1 - z0) >= (x1 - x0)
+    cx, cz = (x0 + x1) / 2, (z0 + z1) / 2
+    a = Vector((cx, y0 + 0.007, z0)) if vertical else Vector((x0, y0 + 0.007, cz))
+    b = Vector((cx, y0 + 0.007, z1)) if vertical else Vector((x1, y0 + 0.007, cz))
+    d = (b - a).normalized()
+    largo = (b - a).length
+    punta = min(0.035, largo * 0.2)
+    piezas = [bu.varilla("barra", a, b, 0.0065, m, 16),
+              bu.varilla("punta1", a - d * 0.005, a + d * punta, 0.0072, NEGRO, 16),
+              bu.varilla("punta2", b - d * punta, b + d * 0.005, 0.0072, NEGRO, 16)]
+    for q in (a + d * min(0.012, largo * 0.1), b - d * min(0.012, largo * 0.1)):
+        piezas.append(bu.varilla("soporte", q, Vector((q.x, y1, q.z)), 0.0045, NEGRO, 10))
+    return bu.unir(p["id"], piezas)
+
+
+class Caja:
+    """Lo único que ve el código de una pieza especial: su caja, sus materiales y las herramientas de geometría."""
+    def __init__(self, p):
+        (self.x0, self.x1), (self.y0, self.y1), (self.z0, self.z1) = rangos(p)
+        self.ancho, self.fondo, self.alto = self.x1 - self.x0, self.y1 - self.y0, self.z1 - self.z0
+        self.mat, self.interior, self.cromo, self.negro = mat(p), INTERIOR, CROMO, NEGRO
+        self.materiales = dict(MATS)
+        self.math, self.Vector = math, Vector
+        self.caja = lambda nombre, x, y, z, m=None, bisel=0.0: bu.caja(str(nombre)[:40], x, y, z, m or self.mat, bisel)
+        self.varilla = lambda nombre, p1, p2, r, m=None, lados=12: bu.varilla(str(nombre)[:40], p1, p2, r, m or self.mat, lados)
+        self.tubo = lambda nombre, puntos, r, m=None: bu.tubo(str(nombre)[:40], [Vector(q) for q in puntos], r, m or self.mat)
+        self.cubeta = lambda nombre, x, y, z, m=None, radio=0.03: bu.cubeta(str(nombre)[:40], x, y, z, m or self.mat, radio)
+        self.cilindro = lambda nombre, x, y, z, m=None, eje="z": cilindro_en(str(nombre)[:40], x, y, z, m or self.mat, eje)
+        self.unir = lambda nombre, objs: bu.unir(str(nombre)[:40], list(objs))
+        self.restar = bu.restar
+
+
+def t_codigo(p):
+    """Pieza especial con su propio código (revisado por seguro.py). Sin código válido, una caja de su tamaño."""
+    try:
+        f = seguro.compilar(p.get("codigo") or "")
+        r = f(Caja(p))
+    except Exception as e:
+        avisos.append(f"{p['id']}: su código falló ({e}); se puso una caja")
+        return bu.caja(p["id"], *rangos(p), mat(p), 0.002)
+    objs = [o for o in (r if isinstance(r, (list, tuple)) else [r]) if o is not None]
+    if not objs:
+        return bu.caja(p["id"], *rangos(p), mat(p), 0.002)
+    return bu.unir(p["id"], objs) if len(objs) > 1 else objs[0]
+
+
 def t_vidrio(p):
     vid = mat(p) if p.get("material") in MATS else (MATS.get("vidrio") or bu.material("vidrio_aureo", (0.85, 0.92, 0.95), 0, 0.05, alfa=0.28))
     return bu.caja(p["id"], *rangos(p), vid)
 
 
 def t_cubeta(p):
-    return bu.cubeta(p["id"], *rangos(p), mat(p, CROMO), 0.03)
+    """Una o varias cubetas (cantidad) bajo un borde de acero calado, con desagüe y cañería hacia el muro."""
+    (x0, x1), (y0, y1), (z0, z1) = rangos(p)
+    n = max(1, min(4, int(p.get("cantidad") or 1)))
+    m = mat(p, CROMO)
+    sep, marco = 0.015, 0.012
+    ancho = (x1 - x0 - 2 * marco - sep * (n - 1)) / n
+    borde = bu.caja(p["id"] + "_borde", (x0, x1), (y0, y1), (z1, z1 + 0.0025), m, 0.002)
+    partes = [borde]
+    for i in range(n):
+        cx0 = x0 + marco + i * (ancho + sep)
+        cx1 = cx0 + ancho
+        cy0, cy1 = y0 + marco, y1 - marco
+        bu.restar(borde, bu.caja(f"hueco{i}", (cx0, cx1), (cy0, cy1), (z1 - 0.05, z1 + 0.05), m))
+        partes.append(bu.cubeta(f"{p['id']}_{i}", (cx0, cx1), (cy0, cy1), (z0, z1 + 0.001), m, 0.03))
+        cx, cy = (cx0 + cx1) / 2, (cy0 + cy1) / 2 - 0.03
+        bpy.ops.mesh.primitive_cylinder_add(radius=0.04, depth=0.004, location=(cx, cy, z0 + 0.003))
+        bpy.context.active_object.data.materials.append(OSCURO)
+        partes.append(bpy.context.active_object)
+        if z0 > 0.2:          # cañería hacia el muro (se ve al abrir las puertas)
+            partes.append(bu.varilla("bajada", (cx, cy, z0), (cx, cy, z0 - 0.12), 0.019, PVC))
+            partes.append(bu.varilla("al_muro", (cx, cy, z0 - 0.12), (cx, F / 2 - 0.01, z0 - 0.12), 0.019, PVC))
+    return bu.unir(p["id"], partes)
 
 
 def t_llave(p):
@@ -331,10 +407,10 @@ def t_organica(p):
 
 TIPOS = {"panel": t_panel, "cubierta": t_cubierta, "carcasa": t_carcasa, "puerta": t_puerta, "cajon": t_cajon,
          "repisa": t_repisa, "rejilla": t_rejilla, "pata": t_pata, "cilindro": t_cilindro, "tirador": t_tirador,
-         "vidrio": t_vidrio, "cubeta": t_cubeta, "llave": t_llave, "cojin": t_cojin, "organica": t_organica}
+         "vidrio": t_vidrio, "cubeta": t_cubeta, "llave": t_llave, "cojin": t_cojin, "organica": t_organica, "codigo": t_codigo}
 
 # ---------------- armar ----------------
-objs, raices, avisos = {}, {}, []
+objs, raices = {}, {}
 for p in PLAN["piezas"]:
     f = TIPOS.get(p["tipo"])
     if not f:

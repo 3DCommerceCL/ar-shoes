@@ -16,9 +16,13 @@ from pathlib import Path
 from generator import analizar, config, image_prep, net, prompts, proporcion
 from generator_muebles import categorias, vision
 
+from . import fichas, seguro
+
+EJEMPLOS = Path(__file__).resolve().parent / "ejemplos"
+
 TIPOS = ["carcasa", "panel", "cubierta", "puerta", "cajon", "repisa", "rejilla", "pata", "cilindro", "tirador", "vidrio",
-         "cubeta", "llave", "cojin", "organica"]
-FORMAS = ["", "barra", "pomo", "perfil", "cilindro", "conica", "cuadrada", "vidrio", "cuello_cisne", "cojin", "caja"]
+         "cubeta", "llave", "cojin", "organica", "codigo"]
+FORMAS = ["", "barra", "barra_puntas", "pomo", "perfil", "cilindro", "conica", "cuadrada", "vidrio", "cuello_cisne", "cojin", "caja"]
 TIPOS_MAT = ["madera", "melamina", "laca", "metal", "cromo", "vidrio", "piedra", "plastico", "tela", "cuero", "espejo"]
 TEXTURAS = ["ninguna", "madera", "granito", "marmol"]
 MESHY_POLY = {"bajo": 6000, "medio": 15000, "alto": 40000}
@@ -40,7 +44,8 @@ ESQUEMA = {
         "piezas": {"type": "array", "items": {
             "type": "object", "additionalProperties": False,
             "required": ["id", "nombre", "tipo", "metodo", "x", "y", "z", "ancho", "fondo", "alto", "material", "animar",
-                         "bisagra", "padre", "requiere", "espesor", "forma", "igual_a", "descripcion", "prompt_imagen", "detalle"],
+                         "bisagra", "padre", "requiere", "espesor", "forma", "igual_a", "descripcion", "prompt_imagen", "detalle",
+                         "cantidad", "codigo"],
             "properties": {
                 "id": {"type": "string"}, "nombre": {"type": "string"},
                 "tipo": {"type": "string", "enum": TIPOS}, "metodo": {"type": "string", "enum": ["blender", "meshy"]},
@@ -51,7 +56,8 @@ ESQUEMA = {
                 "padre": {"type": "string"}, "requiere": {"type": "string"}, "espesor": {"type": "number"},
                 "forma": {"type": "string", "enum": FORMAS}, "igual_a": {"type": "string"},
                 "descripcion": {"type": "string"}, "prompt_imagen": {"type": "string"},
-                "detalle": {"type": "string", "enum": ["bajo", "medio", "alto"]}}}},
+                "detalle": {"type": "string", "enum": ["bajo", "medio", "alto"]},
+                "cantidad": {"type": "number"}, "codigo": {"type": "string"}}}},
         "supuestos": {"type": "array", "items": {"type": "string"}},
     },
 }
@@ -69,6 +75,9 @@ DATOS
 - Nivel de detalle por defecto para Meshy: {detalle}
 - Indicaciones de la persona: {prompt}
 {imagenes}
+
+FICHA DEL MUEBLE (la confirmó la persona: MANDA sobre lo que creas ver en la foto; cada dato tiene que quedar en el plan)
+{ficha}
 
 SISTEMA DE COORDENADAS (cm)
 - Origen en la esquina FRONTAL-IZQUIERDA del mueble, a nivel del piso (mirando el mueble de frente).
@@ -92,7 +101,9 @@ CÓMO SE ARMA UN MUEBLE DE PANELES (closet, cómoda, mueble de cocina, velador, 
 - Tiradores: tipo "tirador" (forma barra, pomo o perfil) con "padre" = id de la puerta o cajón que mueven, apoyados en su
   cara del frente (y de -3 a 0). La caja del tirador es la barra completa (una barra vertical: ancho ~1,5, alto 10-30).
 - Zócalo, cubierta (tipo "cubierta"), divisiones y travesaños: "panel". Patas: "pata" (forma cilindro, conica o cuadrada).
-- Cubeta de lavaplatos: "cubeta" (abierta arriba): su borde arriba a ras de la cubierta y su profundidad real (15 a 20 cm),
+- Tiradores de barra con puntas negras (como los de la foto de ejemplo): forma "barra_puntas".
+- Cubeta de lavaplatos: "cubeta" (abierta arriba), una sola pieza con "cantidad" = número de cubetas (se arman lado a lado
+  bajo un borde de acero, con desagüe y cañería hacia el muro): su borde arriba a ras de la cubierta y su profundidad real (15 a 20 cm),
   hundida en la carcasa; la cubierta se calará sola donde esté la cubeta. Llave o grifo: "llave", apoyada sobre la cubierta.
 - Tapizados (sofá, sillón, cama): "cojin" para asientos, respaldos y brazos, sobre una base de "panel" o "pata".
 
@@ -114,17 +125,35 @@ ANIMACIONES ("animar")
 - Si se pidieron: puertas (con su bisagra), cajones y las repisas o rejillas que se pueden sacar. Lo demás, false.
 - Si no se pidieron: todo false.
 
+PIEZAS ESPECIALES CON CÓDIGO (tipo "codigo")
+- Si una pieza tiene una forma que ningún tipo hace bien (moldura, escurridor, celosía, respaldo de listones curvos, patas en
+  X, perilla tallada que no amerita Meshy), escribe en "codigo" el CUERPO de una función de Python que la construye dentro de
+  su caja y devuelve el objeto (o una lista). Solo puedes usar `c`, operaciones, bucles, listas, range/len/min/max/abs/round:
+  sin import, sin open, sin atributos que empiecen con «_».
+  c.x0, c.x1, c.y0, c.y1, c.z0, c.z1 = los límites de la caja en METROS (y0 es el frente: el frente mira a -Y); c.ancho,
+  c.fondo, c.alto; c.mat (su material), c.interior, c.cromo, c.negro, c.materiales[id]; c.math, c.Vector;
+  c.caja(nombre, (x0,x1), (y0,y1), (z0,z1), mat=None, bisel=0) · c.varilla(nombre, p1, p2, radio, mat=None, lados=12) ·
+  c.tubo(nombre, [puntos], radio, mat=None) · c.cilindro(nombre, (x0,x1), (y0,y1), (z0,z1), mat=None, eje="z") ·
+  c.cubeta(nombre, (x0,x1), (y0,y1), (z0,z1), mat=None, radio=0.03) · c.unir(nombre, [objetos]) · c.restar(obj, cortador).
+  Ejemplo (celosía de 5 listones): "ls = []
+for i in range(5):
+    x = c.x0 + c.ancho * (i + 0.5) / 5
+    ls.append(c.caja('l', (x - 0.01, x + 0.01), (c.y0, c.y1), (c.z0, c.z1)))
+return c.unir('celosia', ls)"
+- En las demás piezas "codigo" va vacío. Prefiere los tipos normales: el código es para lo que de verdad no calza.
+{recetas}
 MATERIALES
 - Pocos materiales (2 a 6), con el color real de la foto en hex (#rrggbb) y textura madera, granito o marmol cuando
   corresponda. Interiores claros si no se ven.
 
 OTROS CAMPOS
 - id: corto, en minúsculas, sin espacios, único (puerta_izq, cajon_1, manilla_1…). nombre: en español, para la persona.
-- Campos que no aplican: "" (padre, requiere, igual_a, descripcion, prompt_imagen), 0 (espesor), "ninguna" (bisagra), ""
-  (forma) y detalle "medio".
+- Campos que no aplican: "" (padre, requiere, igual_a, descripcion, prompt_imagen, codigo), 0 (espesor, cantidad),
+  "ninguna" (bisagra), "" (forma) y detalle "medio".
 - resumen: 1 o 2 frases de cómo es el mueble. supuestos: lo que tuviste que suponer (lo que no se ve en la foto).
 - Mide sobre la imagen limpia: las proporciones de puertas, cajones y divisiones salen de ahí, como fracción del ancho y del
   alto reales. Prefiere menos piezas bien puestas que muchas mal puestas (máximo 60).
+{ejemplos}
 - ANTES DE RESPONDER revisa: cada cosa que la persona o la foto dicen que va arriba, abajo, a la izquierda o a la derecha
   está donde corresponde según z y x; ninguna pieza se sale del mueble; las puertas cubren el frente sin superponerse."""
 
@@ -173,19 +202,98 @@ def limpiar_foto(foto: Path, carpeta: Path, medidas, tiene_grifo=False, alto_ext
             "objeto": frase, "costo_usd": float(meta.get("costo_usd") or config.costo_imagen())}
 
 
+def evaluar_ficha(medidas, prompt="", foto=None, carpeta=None, tiene_grifo=False, alto_extra=0, log=print):
+    """Paso 1: con la foto limpia (si hay), la IA reconoce el tipo de mueble y propone su ficha llena."""
+    carpeta = Path(carpeta)
+    info, imagenes = {}, []
+    if foto:
+        info = limpiar_foto(Path(foto), carpeta, medidas, tiene_grifo, alto_extra, log)
+        imagenes = [info["entrada"], info["frontal"]]
+    log("La IA está reconociendo el mueble y llenando su ficha…")
+    ficha = fichas.evaluar(medidas, prompt, imagenes)
+    if info.get("categoria") and ficha["tipo"] == "otro":
+        ficha["tipo"] = fichas.tipo_de(info["categoria"])
+        ficha = fichas.normalizar(ficha)
+    return ficha, {"costo_imagen_usd": round(info.get("costo_usd", 0), 4), "categoria_vision": info.get("categoria", ""),
+                   "foto": info.get("objeto", "")}
+
+
+def vista_superior(carpeta: Path, medidas, log=print):
+    """La planta (lo que se hizo a mano con el lavaplatos): de aquí salen cubetas, llave y lo que va sobre la cubierta."""
+    destino = carpeta / "superior.png"
+    if destino.exists():
+        return destino, 0.0
+    entrada = carpeta / "entrada.png"
+    if not entrada.exists():
+        return None, 0.0
+    log("La IA está sacando la vista desde arriba (la planta de la cubierta)…")
+    texto_med = prompts.texto_medidas("cenital", medidas["alto"], medidas["ancho"], medidas["fondo"])
+    ruta, meta = image_prep.generar_vista(entrada, destino, "cenital", "blanco", "", None, None, "", texto_med)
+    rel = proporcion.objetivo("cenital", medidas["alto"], medidas["ancho"], medidas["fondo"])
+    if rel:
+        crudo = ruta.with_name("superior_crudo.png")
+        ruta.replace(crudo)
+        ajuste = proporcion.corregir(crudo, rel, ruta)
+        if not ajuste or not ajuste.get("aplicado"):
+            crudo.replace(ruta)
+    return ruta, float(meta.get("costo_usd") or config.costo_imagen())
+
+
+def _compacto(plan, maximo=9000):
+    """Un plan resuelto como ejemplo, sin lo que no enseña nada (campos vacíos)."""
+    piezas = [{k: v for k, v in p.items() if v not in ("", 0, False, None, "ninguna", "medio") or k in ("x", "y", "z")}
+              for p in plan["piezas"]]
+    t = json.dumps({"nombre": plan.get("nombre"), "medidas": plan["medidas"], "materiales": plan.get("materiales", []),
+                    "ficha": fichas.como_texto(plan.get("ficha")), "piezas": piezas}, ensure_ascii=False, separators=(",", ":"))
+    return t[:maximo]
+
+
+def ejemplos_para(tipo, de_biblioteca=()):
+    """Lo aprendido para este tipo de mueble: los planes de ejemplo del repositorio y los muebles guardados en la
+    biblioteca (los más nuevos), y las piezas con código que ya funcionaron (recetas)."""
+    planes = []
+    f = EJEMPLOS / f"{tipo}.json"
+    if f.exists():
+        planes.append(json.loads(f.read_text(encoding="utf-8")))
+    planes += [p for p in de_biblioteca if (p.get("ficha") or {}).get("tipo") == tipo][:2]
+    recetas = []
+    for p in de_biblioteca:
+        for q in p.get("piezas", []):
+            if q.get("tipo") == "codigo" and q.get("codigo") and not seguro.revisar(q["codigo"]):
+                recetas.append(f"- {q.get('nombre')} ({q['ancho']} × {q['fondo']} × {q['alto']} cm):\n{q['codigo']}")
+    return planes[:3], recetas[:6]
+
+
 def planificar(medidas, modo="hibrido", animaciones=True, detalle="medio", prompt="", foto=None, carpeta=None,
-               tiene_grifo=False, alto_extra=0, categoria="", log=print):
-    """Devuelve (plan normalizado, informe). foto: Path o None (solo con la descripción)."""
+               tiene_grifo=False, alto_extra=0, categoria="", log=print, ficha=None, de_biblioteca=()):
+    """Paso 2: el plan pieza por pieza. Devuelve (plan normalizado, informe). foto: Path o None (solo la descripción).
+    Si el paso 1 ya dejó la foto limpia en la carpeta, se reutiliza (no se paga dos veces)."""
     carpeta = Path(carpeta)
     contenido, costo, info = [], 0.0, {}
-    if foto:
+    if foto and not (carpeta / "frontal.png").exists():
         info = limpiar_foto(Path(foto), carpeta, medidas, tiene_grifo, alto_extra, log)
         costo += info["costo_usd"]
         categoria = categoria or info["categoria"]
+    elif foto:
+        info = {"entrada": carpeta / "entrada.png", "frontal": carpeta / "frontal.png"}
+    tipo = (ficha or {}).get("tipo") or "otro"
+    superior = None
+    if foto and tipo in ("mueble_cocina", "escritorio"):
+        superior, c = vista_superior(carpeta, medidas, log)
+        costo += c
     perfil = categorias.perfil(categoria or "otro")
-    imagenes = ("- Imagen 1: la foto original del cliente (materiales, colores y detalles).\n"
-                "- Imagen 2: la vista frontal limpia, con la proporción real del mueble (mide aquí).") if foto else \
-        "- No hay foto: diseña el mueble según las indicaciones, con proporciones creíbles."
+    if foto:
+        imagenes = ("- Imagen 1: la foto original del cliente (materiales, colores y detalles).\n"
+                    "- Imagen 2: la vista frontal limpia, con la proporción real del mueble (mide aquí lo de frente).")
+        if superior:
+            imagenes += "\n- Imagen 3: la vista desde arriba (mide aquí cubetas, llave y lo que va sobre la cubierta)."
+    else:
+        imagenes = "- No hay foto: diseña el mueble según las indicaciones y la ficha, con proporciones creíbles."
+    planes, recetas = ejemplos_para(tipo, de_biblioteca)
+    texto_ej = ("EJEMPLOS RESUELTOS de este tipo de mueble (planes que quedaron bien; imita su estructura, su nivel de "
+                "detalle y sus convenciones, NO sus medidas ni sus colores):\n" + "\n".join(_compacto(p) for p in planes)) if planes else ""
+    texto_rec = ("Piezas con código que ya funcionaron en otros muebles (puedes reusarlas adaptando medidas):\n"
+                 + "\n".join(recetas)) if recetas else ""
     texto = INSTRUCCION.format(
         ancho=medidas["ancho"], fondo=medidas["fondo"], alto=medidas["alto"],
         extra_alto=(f" Además, sobre la cubierta hay una llave o grifo de unos {alto_extra} cm." if alto_extra else
@@ -193,11 +301,14 @@ def planificar(medidas, modo="hibrido", animaciones=True, detalle="medio", promp
         categoria=perfil["categoria"], colocacion="al piso" if perfil["colocacion"] == "piso" else f"en la {perfil['colocacion']}",
         nota=perfil.get("nota") or "—", modo_texto=MODOS.get(modo, MODOS["hibrido"]),
         animaciones="sí, puertas, cajones y repisas que se sacan" if animaciones else "no",
-        detalle=detalle, prompt=prompt or "(ninguna)", imagenes=imagenes, lista=", ".join(categorias.lista()))
+        detalle=detalle, prompt=prompt or "(ninguna)", imagenes=imagenes, lista=", ".join(categorias.lista()),
+        ficha=fichas.como_texto(ficha) or "(sin ficha)", ejemplos=texto_ej, recetas=texto_rec)
     contenido.append({"type": "input_text", "text": texto})
     if foto:
         contenido.append({"type": "input_image", "image_url": analizar._data_uri(info["entrada"])})
         contenido.append({"type": "input_image", "image_url": analizar._data_uri(info["frontal"])})
+        if superior:
+            contenido.append({"type": "input_image", "image_url": analizar._data_uri(superior)})
     log("La IA está planificando las piezas del mueble…")
     modelo = config.var("AUREO_MODELO_PLAN", "gpt-5.4")
     try:
@@ -209,12 +320,14 @@ def planificar(medidas, modo="hibrido", animaciones=True, detalle="medio", promp
         plan, uso = _llamar_plan(contenido, modelo)
     plan = normalizar(plan, medidas, modo)
     plan["modo"], plan["animaciones"], plan["detalle"] = modo, bool(animaciones), detalle
+    plan["ficha"] = ficha or None
     # la categoría la decide el plan (la visión fue la pista); lo que no está en la tabla de Aureo queda «otro»
     cat = str(plan.get("categoria") or "").strip().lower()
     plan["categoria"] = cat if cat in categorias.CATEGORIAS else perfil["categoria"]
     if plan.get("colocacion") not in ("piso", "pared", "superficie"):
         plan["colocacion"] = categorias.perfil(plan["categoria"])["colocacion"]
-    return plan, {"modelo": modelo, "uso": uso, "costo_imagen_usd": round(costo, 4), "foto": info.get("objeto", "")}
+    return plan, {"modelo": modelo, "uso": uso, "costo_imagen_usd": round(costo, 4), "foto": info.get("objeto", ""),
+                  "ejemplos": len(planes), "recetas": len(recetas)}
 
 
 def _num(v, defecto=0.0):
@@ -270,6 +383,15 @@ def normalizar(plan, medidas=None, modo=None):
         q["detalle"] = p.get("detalle") if p.get("detalle") in MESHY_POLY else "medio"
         for k in ("padre", "requiere", "igual_a", "descripcion", "prompt_imagen"):
             q[k] = str(p.get(k) or "")[:600]
+        q["cantidad"] = int(min(max(_num(p.get("cantidad")), 0), 12))
+        q["codigo"] = str(p.get("codigo") or "")[:seguro.MAX_LARGO]
+        if q["codigo"]:
+            motivo = seguro.revisar(q["codigo"])
+            if motivo:       # un código que no pasa la revisión no se guarda: la pieza queda como caja
+                plan.setdefault("supuestos", []).append(f"El código de «{q['nombre']}» no pasó la revisión ({motivo}); quedó como caja.")
+                q["codigo"] = ""
+        if q["tipo"] == "codigo" and not q["codigo"]:
+            q["tipo"] = "panel"
         if p.get("asset"):
             q["asset"] = str(p["asset"])[:40]
         piezas.append(q)
@@ -290,7 +412,7 @@ def normalizar(plan, medidas=None, modo=None):
             if delante:
                 q["requiere"] = delante[0]["id"]
     plan["piezas"] = piezas
-    plan["supuestos"] = [str(s)[:300] for s in (plan.get("supuestos") or [])][:12]
+    plan["supuestos"] = [str(s)[:300] for s in (plan.get("supuestos") or [])][:14]
     plan["nombre"] = str(plan.get("nombre") or "Mueble")[:80]
     plan["resumen"] = str(plan.get("resumen") or "")[:600]
     return plan
