@@ -110,6 +110,8 @@ INSTRUCCION = """Mira el mueble de la foto (o la descripción) y llena su ficha 
 2. "respuestas": responde TODAS las preguntas de esa ficha (y solo esas), con el id exacto. "valor" en texto corto
    (números como "2", sí/no como "sí"/"no", opciones con el texto exacto de la opción). "seguro": false si no se ve bien en
    la foto y lo estás suponiendo (la persona lo va a revisar).
+   Lo que NO se ve (el interior, la parte de atrás) NO se responde "no visible" ni "no": se responde lo TÍPICO de ese tipo
+   de mueble (por ejemplo, una repisa interior por módulo con puertas, dos rejillas en un refrigerador) con seguro=false.
 3. "descripcion": una frase de cómo es el mueble.
 Medidas reales (cm): ancho {ancho}, fondo {fondo}, alto {alto}. Indicaciones de la persona: {prompt}
 

@@ -24,7 +24,7 @@ import sys
 from pathlib import Path
 
 import bpy
-from mathutils import Vector
+from mathutils import Matrix, Vector
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 import blender_util as bu  # noqa: E402
@@ -367,6 +367,64 @@ def t_cojin(p):
     return o
 
 
+MONTADAS = ("manilla", "tirador", "pomo", "perilla", "jalador", "asa")
+
+
+def es_montada(p):
+    """Una pieza que va atornillada en una puerta o un cajón (una manilla): tiene un lado que toca la puerta."""
+    return p.get("era") == "tirador" or (bool(p.get("padre")) and any(m in (p.get("nombre") or "").lower() for m in MONTADAS))
+
+
+def _vertices(nuevos):
+    bpy.context.view_layer.update()
+    return [o.matrix_world @ v.co for o in nuevos if o.type == "MESH" for v in o.data.vertices]
+
+
+def _celdas(pts, eje_a, eje_b, lado):
+    return len({(round(q[eje_a] / lado), round(q[eje_b] / lado)) for q in pts})
+
+
+def orientar_montada(raiz, nuevos, p):
+    """Meshy entrega la manilla como la vio en su imagen (a veces con los soportes hacia abajo). Se gira para que su largo
+    vaya a lo largo de su caja y sus soportes queden hacia la puerta (+Y en Blender, detrás de la manilla), y se ajusta sin
+    deformarla al tamaño de la caja. El lado de los soportes es el que ocupa menos (dos puntos contra una barra continua)."""
+    pts = _vertices(nuevos)
+    if not pts:
+        return
+    lo = [min(q[i] for q in pts) for i in range(3)]
+    hi = [max(q[i] for q in pts) for i in range(3)]
+    ext = [hi[i] - lo[i] for i in range(3)]
+    caja = [p["ancho"] / 100, p["fondo"] / 100, p["alto"] / 100]
+    # el eje más largo de la malla va al eje más largo de la caja, y así con los otros dos
+    malla_orden = sorted(range(3), key=lambda i: ext[i], reverse=True)
+    caja_orden = sorted(range(3), key=lambda i: caja[i], reverse=True)
+    R = Matrix(((0, 0, 0), (0, 0, 0), (0, 0, 0)))
+    for a, b in zip(malla_orden, caja_orden):
+        R[b][a] = 1
+    if R.determinant() < 0:
+        b = caja_orden[2]
+        R[b][malla_orden[2]] = -1
+    raiz.rotation_euler = R.to_euler()
+    pts = _vertices(nuevos)
+    lo = [min(q[i] for q in pts) for i in range(3)]
+    hi = [max(q[i] for q in pts) for i in range(3)]
+    fondo = hi[1] - lo[1]
+    lado = max(hi[0] - lo[0], hi[2] - lo[2]) / 40 or 0.001
+    frente = [q for q in pts if q[1] < lo[1] + fondo * 0.25]
+    atras = [q for q in pts if q[1] > hi[1] - fondo * 0.25]
+    if frente and atras and _celdas(frente, 0, 2, lado) < _celdas(atras, 0, 2, lado) * 0.75:
+        largo = 0 if (hi[0] - lo[0]) >= (hi[2] - lo[2]) else 2      # media vuelta en torno a su largo
+        giro = Matrix.Rotation(math.pi, 3, "X" if largo == 0 else "Z")
+        raiz.rotation_euler = (giro @ raiz.rotation_euler.to_matrix()).to_euler()
+        pts = _vertices(nuevos)
+        lo = [min(q[i] for q in pts) for i in range(3)]
+        hi = [max(q[i] for q in pts) for i in range(3)]
+    # sin deformar: que el largo calce con el de la caja
+    eje = caja_orden[0]
+    s = caja[eje] / max(1e-6, hi[eje] - lo[eje])
+    raiz.scale = (s, s, s)
+
+
 def importar_glb(p):
     """Pieza de Meshy ya a escala exacta (base en 0, centrada): se asienta en el centro-abajo de su caja."""
     antes = set(bpy.data.objects)
@@ -376,15 +434,21 @@ def importar_glb(p):
     for o in nuevos:
         if o.parent not in nuevos:
             bu.emparentar(o, raiz)
-    if p.get("rotar"):        # la misma pieza de Meshy puesta de otro modo (una manilla vertical usada en horizontal)
+    if es_montada(p):
+        orientar_montada(raiz, nuevos, p)
+    elif p.get("rotar"):      # la misma pieza de Meshy puesta de otro modo (una manilla vertical usada en horizontal)
         raiz.rotation_euler.y = math.radians(p["rotar"])
     bpy.context.view_layer.update()
     pts = [o.matrix_world @ Vector(c) for o in nuevos if o.type == "MESH" for c in o.bound_box]
     lo = Vector((min(q.x for q in pts), min(q.y for q in pts), min(q.z for q in pts)))
     hi = Vector((max(q.x for q in pts), max(q.y for q in pts), max(q.z for q in pts)))
     (x0, x1), (y0, y1), (z0, z1) = rangos(p)
-    destino = Vector(((x0 + x1) / 2, (y0 + y1) / 2, z0))
-    origen = Vector(((lo.x + hi.x) / 2, (lo.y + hi.y) / 2, lo.z))
+    if es_montada(p):     # centrada en su caja y con los soportes apoyados en la puerta (la cara de atrás de la caja)
+        destino = Vector(((x0 + x1) / 2, y1, (z0 + z1) / 2))
+        origen = Vector(((lo.x + hi.x) / 2, hi.y, (lo.z + hi.z) / 2))
+    else:
+        destino = Vector(((x0 + x1) / 2, (y0 + y1) / 2, z0))
+        origen = Vector(((lo.x + hi.x) / 2, (lo.y + hi.y) / 2, lo.z))
     raiz.location = destino - origen
     return raiz
 
@@ -408,6 +472,39 @@ def t_organica(p):
 TIPOS = {"panel": t_panel, "cubierta": t_cubierta, "carcasa": t_carcasa, "puerta": t_puerta, "cajon": t_cajon,
          "repisa": t_repisa, "rejilla": t_rejilla, "pata": t_pata, "cilindro": t_cilindro, "tirador": t_tirador,
          "vidrio": t_vidrio, "cubeta": t_cubeta, "llave": t_llave, "cojin": t_cojin, "organica": t_organica, "codigo": t_codigo}
+
+# ---------------- ajustes antes de armar ----------------
+
+def bisagra_por_manilla(piezas):
+    """La bisagra va en el lado contrario a la manilla: una puerta con la manilla en su borde izquierdo abre con la bisagra
+    a la derecha. Si el plan (o la ficha) dijo otra cosa, manda la manilla, que es lo que se ve en la foto. Devuelve los
+    cambios hechos, para avisar."""
+    cambios = []
+    for d in [x for x in piezas if x.get("tipo") == "puerta" and x.get("bisagra") in ("izquierda", "derecha")]:
+        manillas = [x for x in piezas if x.get("padre") == d["id"] and x.get("tipo") in ("tirador", "organica", "codigo")]
+        if not manillas or d["ancho"] <= 0:
+            continue
+        cx = sum(m["x"] + m["ancho"] / 2 for m in manillas) / len(manillas)
+        rel = (cx - d["x"]) / d["ancho"]
+        lado = "derecha" if rel < 0.4 else "izquierda" if rel > 0.6 else None
+        if lado and lado != d["bisagra"]:
+            cambios.append(f"{d.get('nombre') or d['id']}: la bisagra pasó a la {lado} (la manilla está al otro lado)")
+            d["bisagra"] = lado
+    return cambios
+
+
+for cambio in bisagra_por_manilla(PLAN["piezas"]):
+    avisos.append(cambio)
+
+# El borde de una cubeta va a ras de la superficie de la cubierta que la recibe: el plan a veces lo deja en la cara de abajo
+# de la cubierta y el lavaplatos se ve hundido. Se conserva su profundidad.
+for c in [p for p in PLAN["piezas"] if p["tipo"] == "cubeta"]:
+    for t in [p for p in PLAN["piezas"] if p["tipo"] == "cubierta"]:
+        if c["x"] < t["x"] + t["ancho"] and c["x"] + c["ancho"] > t["x"] and c["y"] < t["y"] + t["fondo"] and c["y"] + c["fondo"] > t["y"]:
+            arriba = t["z"] + t["alto"]
+            if abs(c["z"] + c["alto"] - arriba) > 0.05:
+                c["z"] = round(arriba - c["alto"], 2)
+            break
 
 # ---------------- armar ----------------
 objs, raices = {}, {}
@@ -433,6 +530,20 @@ for c in [p for p in PLAN["piezas"] if p["tipo"] == "cubeta" and p["id"] in objs
                                                  (tz0 - 0.05, tz1 + 0.05), GRIS))
             except Exception as e:
                 avisos.append(f"{t['id']}: no se pudo calar ({e})")
+
+# y todo lo fijo que la cubeta atraviesa (una división, el techo de la carcasa, un travesaño): si no, se ve la pared
+# cruzando el lavaplatos. Lo que se mueve no se toca (se movería con el hueco).
+FIJOS = ("panel", "carcasa", "repisa", "rejilla", "codigo")
+for c in [p for p in PLAN["piezas"] if p["tipo"] == "cubeta" and p["id"] in objs]:
+    (cx0, cx1), (cy0, cy1), (cz0, cz1) = rangos(c)
+    for t in [p for p in PLAN["piezas"] if p["tipo"] in FIJOS and not p.get("animar") and p["id"] in objs]:
+        (tx0, tx1), (ty0, ty1), (tz0, tz1) = rangos(t)
+        if cx0 < tx1 and cx1 > tx0 and cy0 < ty1 and cy1 > ty0 and cz0 - 0.01 < tz1 and cz1 + 0.06 > tz0:
+            try:
+                bu.restar(objs[t["id"]], bu.caja("hueco_cubeta", (cx0 - 0.002, cx1 + 0.002), (cy0 - 0.002, cy1 + 0.002),
+                                                 (cz0 - 0.01, cz1 + 0.06), GRIS))
+            except Exception as e:
+                avisos.append(f"{t['id']}: no se pudo calar para la cubeta ({e})")
 
 # ---------------- articulaciones ----------------
 ABRE = math.radians(100)

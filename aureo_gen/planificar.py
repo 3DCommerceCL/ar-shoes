@@ -78,6 +78,8 @@ DATOS
 
 FICHA DEL MUEBLE (la confirmó la persona: MANDA sobre lo que creas ver en la foto; cada dato tiene que quedar en el plan)
 {ficha}
+Si un dato de la ficha está vacío o dice que no se ve, NO lo tomes como "ninguno": pon lo típico de ese tipo de mueble
+(por ejemplo, una repisa interior que se saca en cada módulo con puertas) y anótalo en "supuestos".
 
 SISTEMA DE COORDENADAS (cm)
 - Origen en la esquina FRONTAL-IZQUIERDA del mueble, a nivel del piso (mirando el mueble de frente).
@@ -411,11 +413,31 @@ def normalizar(plan, medidas=None, modo=None):
             delante = [d for d in puertas if d["x"] <= cx <= d["x"] + d["ancho"] and d["z"] <= cz <= d["z"] + d["alto"] and d["y"] <= q["y"]]
             if delante:
                 q["requiere"] = delante[0]["id"]
+    for cambio in bisagra_por_manilla(piezas):
+        plan.setdefault("supuestos", []).append(cambio)
     plan["piezas"] = piezas
     plan["supuestos"] = [str(s)[:300] for s in (plan.get("supuestos") or [])][:14]
     plan["nombre"] = str(plan.get("nombre") or "Mueble")[:80]
     plan["resumen"] = str(plan.get("resumen") or "")[:600]
     return plan
+
+
+def bisagra_por_manilla(piezas):
+    """La bisagra va en el lado contrario a la manilla: una puerta con la manilla en su borde izquierdo abre con la bisagra
+    a la derecha. Si el plan (o la ficha) dijo otra cosa, manda la manilla, que es lo que se ve en la foto. Devuelve los
+    cambios hechos, para avisar."""
+    cambios = []
+    for d in [x for x in piezas if x.get("tipo") == "puerta" and x.get("bisagra") in ("izquierda", "derecha")]:
+        manillas = [x for x in piezas if x.get("padre") == d["id"] and x.get("tipo") in ("tirador", "organica", "codigo")]
+        if not manillas or d["ancho"] <= 0:
+            continue
+        cx = sum(m["x"] + m["ancho"] / 2 for m in manillas) / len(manillas)
+        rel = (cx - d["x"]) / d["ancho"]
+        lado = "derecha" if rel < 0.4 else "izquierda" if rel > 0.6 else None
+        if lado and lado != d["bisagra"]:
+            cambios.append(f"{d.get('nombre') or d['id']}: la bisagra pasó a la {lado} (la manilla está al otro lado)")
+            d["bisagra"] = lado
+    return cambios
 
 
 def costo_estimado(plan):

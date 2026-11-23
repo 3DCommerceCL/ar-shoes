@@ -243,7 +243,7 @@ def construir(id_):
                     # la copia va a su medida; si está puesta de otro modo que la original (vertical u horizontal), se
                     # escala con la medida girada y el constructor la gira 90°: no se estira.
                     madre = next(x for x in lista if x["id"] == p["igual_a"])
-                    girada = (pz.eje_mayor(madre) == "alto") != (pz.eje_mayor(p) == "alto")
+                    girada = (pz.eje_mayor(madre) == "alto") != (pz.eje_mayor(p) == "alto") and p["tipo"] != "tirador"
                     q = dict(p, ancho=p["alto"], alto=p["ancho"]) if girada else p
                     destino = dir_piezas / f"{p['id']}.glb"
                     pz.escalar_a(fuente, q, destino)
@@ -252,6 +252,7 @@ def construir(id_):
                         p["rotar"] = 90
                 p["glb"] = str(fuente)
                 if p["tipo"] not in ("organica",):
+                    p["era"] = p["tipo"]
                     p["tipo"] = "organica"
 
     # 3. Blender arma el mueble
