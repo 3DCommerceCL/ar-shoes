@@ -47,6 +47,8 @@ FICHAS = {
         {"id": "cajones", "texto": "Cajones", "tipo": "numero"},
         {"id": "barras", "texto": "Barras para colgar", "tipo": "numero"},
         {"id": "repisas", "texto": "Repisas", "tipo": "numero"},
+        {"id": "repisas_iguales", "texto": "Repisas a la misma distancia entre sí", "tipo": "si_no"},
+        {"id": "alturas_repisas", "texto": "Alturas de las repisas (cm desde el piso, si las sabes)", "tipo": "texto", "ayuda": "30, 65, 100, 135"},
         {"id": "maletero", "texto": "Maletero arriba", "tipo": "si_no"},
     ] + _COMUNES},
     "comoda": {"nombre": "Cómoda / cajonera / velador", "preguntas": [
@@ -58,7 +60,9 @@ FICHAS = {
     ] + _COMUNES},
     "librero": {"nombre": "Librero / estante / vitrina", "preguntas": [
         {"id": "columnas", "texto": "Columnas (módulos)", "tipo": "numero"},
-        {"id": "repisas", "texto": "Repisas por columna", "tipo": "numero"},
+        {"id": "repisas", "texto": "Repisas por columna", "tipo": "texto", "ayuda": "una cifra, o una por columna: 5, 4, 2, 4, 5"},
+        {"id": "repisas_iguales", "texto": "Repisas a la misma distancia entre sí", "tipo": "si_no"},
+        {"id": "alturas_repisas", "texto": "Alturas de las repisas (cm desde el piso, si las sabes)", "tipo": "texto", "ayuda": "30, 65, 100, 135"},
         {"id": "puertas", "texto": "Puertas", "tipo": "numero"},
         {"id": "vidrio", "texto": "Puertas de vidrio", "tipo": "si_no"},
         {"id": "fondo", "texto": "Con tapa trasera", "tipo": "si_no"},
@@ -87,6 +91,8 @@ FICHAS = {
         {"id": "puertas", "texto": "Puertas", "tipo": "numero"},
         {"id": "cajones", "texto": "Cajones", "tipo": "numero"},
         {"id": "repisas", "texto": "Repisas", "tipo": "numero"},
+        {"id": "repisas_iguales", "texto": "Repisas a la misma distancia entre sí", "tipo": "si_no"},
+        {"id": "alturas_repisas", "texto": "Alturas de las repisas (cm desde el piso, si las sabes)", "tipo": "texto", "ayuda": "30, 65, 100, 135"},
     ] + _COMUNES},
 }
 # la categoría de Aureo (generator_muebles) → la ficha que corresponde
@@ -112,6 +118,7 @@ INSTRUCCION = """Mira el mueble de la foto (o la descripción) y llena su ficha 
    la foto y lo estás suponiendo (la persona lo va a revisar).
    Lo que NO se ve (el interior, la parte de atrás) NO se responde "no visible" ni "no": se responde lo TÍPICO de ese tipo
    de mueble (por ejemplo, una repisa interior por módulo con puertas, dos rejillas en un refrigerador) con seguro=false.
+   "Repisas a la misma distancia": mira la FOTO ORIGINAL; si los espacios entre repisas se ven parejos, "sí".
 3. "descripcion": una frase de cómo es el mueble.
 Medidas reales (cm): ancho {ancho}, fondo {fondo}, alto {alto}. Indicaciones de la persona: {prompt}
 

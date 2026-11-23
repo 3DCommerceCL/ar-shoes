@@ -130,6 +130,23 @@ def hilo_evaluar(id_):
         cambiar(id_, estado="fallo", error=mensaje_humano(ex))
 
 
+def hilo_rehacer_imagen(id_, extra, reevaluar):
+    try:
+        d = leer(id_)
+        e = d["entrada"]
+        foto = next(iter(carpeta(id_).glob("foto.*")), None)
+        ficha, costo = pl.rehacer_imagen(foto, carpeta(id_), e["medidas"], extra, e.get("tiene_grifo"), e.get("alto_extra") or 0,
+                                         log=lambda t: avance(id_, t), reevaluar=reevaluar, prompt=e.get("prompt") or "")
+        cambios = {"estado": "ficha_lista", "error": None, "costo_usd": round((d.get("costo_usd") or 0) + costo, 4)}
+        if ficha:
+            cambios["ficha"] = ficha
+        cambiar(id_, **cambios)
+        avance(id_, "Imagen rehecha: revísala; si está bien, confirma la ficha.")
+    except Exception as ex:
+        traceback.print_exc()
+        cambiar(id_, estado="ficha_lista", error=mensaje_humano(ex))
+
+
 def planes_biblioteca():
     """Lo aprendido: los planes de los muebles guardados en la biblioteca, del más nuevo al más viejo."""
     planes = []
@@ -499,6 +516,23 @@ class Manejador(BaseHTTPRequestHandler):
         if metodo != "POST":
             return self._json(404, {"error": "Ruta desconocida."})
         ocupado = d["estado"] in ("evaluando", "planificando", "construyendo")
+        if accion == "imagen":
+            if ocupado or d["estado"] != "ficha_lista":
+                return self._json(409, {"error": "La imagen se rehace mientras se revisa la ficha."})
+            if not next(iter(carpeta(id_).glob("foto.*")), None):
+                return self._json(400, {"error": "Este mueble no tiene foto: no hay imagen que rehacer."})
+            extra = str(b.get("extra") or "").strip()[:800]
+            if not extra:
+                return self._json(400, {"error": "Escribe qué corregir de la imagen."})
+            e = d["entrada"]
+            e["correcciones"] = (e.get("correcciones") or []) + [extra]
+            e["prompt"] = "\n".join(x for x in (e.get("prompt") or "", f"Corrección de la imagen: {extra}") if x)[:3000]
+            cambios = {"entrada": e, "estado": "evaluando", "error": None}
+            if b.get("ficha"):
+                cambios["ficha"] = fi.normalizar(b["ficha"])
+            cambiar(id_, **cambios)
+            threading.Thread(target=hilo_rehacer_imagen, args=(id_, extra, bool(b.get("reevaluar"))), daemon=True).start()
+            return self._json(200, con_archivos(leer(id_)))
         if accion == "ficha":
             if ocupado:
                 return self._json(409, {"error": "El trabajo está ocupado: espera a que termine."})

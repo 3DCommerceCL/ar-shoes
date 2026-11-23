@@ -78,6 +78,8 @@ DATOS
 
 FICHA DEL MUEBLE (la confirmó la persona: MANDA sobre lo que creas ver en la foto; cada dato tiene que quedar en el plan)
 {ficha}
+Las ALTURAS de repisas, cajones y divisiones mídelas en la FOTO ORIGINAL (imagen 1) como fracción del alto del mueble:
+la imagen limpia las puede correr. Si la ficha da las alturas, usa esas.
 Si un dato de la ficha está vacío o dice que no se ve, NO lo tomes como "ninguno": pon lo típico de ese tipo de mueble
 (por ejemplo, una repisa interior que se saca en cada módulo con puertas) y anótalo en "supuestos".
 
@@ -183,7 +185,7 @@ def _llamar_plan(contenido, modelo):
     return datos, resp.get("usage", {})
 
 
-def limpiar_foto(foto: Path, carpeta: Path, medidas, tiene_grifo=False, alto_extra=0, log=print):
+def limpiar_foto(foto: Path, carpeta: Path, medidas, tiene_grifo=False, alto_extra=0, log=print, extra=""):
     """Paso 0 y 1 de Aureo: qué producto es, su categoría, y la vista frontal limpia con la proporción real."""
     carpeta.mkdir(parents=True, exist_ok=True)
     entrada, _ = image_prep.preparar_entrada(foto, carpeta / "entrada.png")
@@ -196,7 +198,8 @@ def limpiar_foto(foto: Path, carpeta: Path, medidas, tiene_grifo=False, alto_ext
     texto_med = prompts.texto_medidas("frontal", alto, ancho, largo, tiene_grifo=sin_alto)
     destino = carpeta / "frontal.png"
     log("La IA está dejando solo el mueble, de frente y con su proporción real…")
-    ruta, meta = image_prep.generar_vista(entrada, destino, "frontal", "blanco", "", None, None, frase, texto_med)
+    # extra: la corrección que escribió la persona (va al final del prompt, con el recordatorio del herraje de Aureo)
+    ruta, meta = image_prep.generar_vista(entrada, destino, "frontal", "blanco", extra, None, None, frase, texto_med)
     if not sin_alto:
         rel = proporcion.objetivo("frontal", alto + (alto_extra or 0), ancho, largo)
         if rel:
@@ -223,6 +226,20 @@ def evaluar_ficha(medidas, prompt="", foto=None, carpeta=None, tiene_grifo=False
         ficha = fichas.normalizar(ficha)
     return ficha, {"costo_imagen_usd": round(info.get("costo_usd", 0), 4), "categoria_vision": info.get("categoria", ""),
                    "foto": info.get("objeto", "")}
+
+
+def rehacer_imagen(foto, carpeta, medidas, extra, tiene_grifo=False, alto_extra=0, log=print, reevaluar=False, prompt=""):
+    """Otra vuelta de la imagen limpia con la corrección de la persona («falta el módulo central de la TV»). La vista
+    desde arriba se borra para que salga de nuevo con la imagen corregida. Con reevaluar, la ficha se vuelve a llenar."""
+    carpeta = Path(carpeta)
+    (carpeta / "superior.png").unlink(missing_ok=True)
+    log("La IA está rehaciendo la imagen limpia con tu corrección…")
+    info = limpiar_foto(Path(foto), carpeta, medidas, tiene_grifo, alto_extra, log, extra)
+    ficha = None
+    if reevaluar:
+        log("La IA está volviendo a llenar la ficha con la imagen nueva…")
+        ficha = fichas.evaluar(medidas, "\n".join(x for x in (prompt, extra) if x), [info["entrada"], info["frontal"]])
+    return ficha, info["costo_usd"]
 
 
 def vista_superior(carpeta: Path, medidas, log=print):
@@ -328,6 +345,7 @@ def planificar(medidas, modo="hibrido", animaciones=True, detalle="medio", promp
     plan = normalizar(plan, medidas, modo)
     plan["modo"], plan["animaciones"], plan["detalle"] = modo, bool(animaciones), detalle
     plan["ficha"] = ficha or None
+    plan.setdefault("supuestos", []).extend(ordenar_repisas(plan["piezas"], ficha))
     # la categoría la decide el plan (la visión fue la pista); lo que no está en la tabla de Aureo queda «otro»
     cat = str(plan.get("categoria") or "").strip().lower()
     plan["categoria"] = cat if cat in categorias.CATEGORIAS else perfil["categoria"]
@@ -449,6 +467,44 @@ def bisagra_por_manilla(piezas):
             cambios.append(f"{d.get('nombre') or d['id']}: la bisagra pasó a la {lado} (la manilla está al otro lado)")
             d["bisagra"] = lado
     return cambios
+
+
+def _respuesta(ficha, qid):
+    return next((str(r.get("valor") or "").strip() for r in (ficha or {}).get("respuestas", []) if r.get("id") == qid), "")
+
+
+def ordenar_repisas(piezas, ficha):
+    """Las alturas de las repisas no se le dejan al ojo de la IA: si la ficha da las alturas, se usan tal cual; si dice
+    que van a la misma distancia, se reparten parejas en cada columna (entre la de más abajo y la de más arriba).
+    Una columna = las repisas o rejillas que se superponen en el ancho. Devuelve qué se hizo, para avisar."""
+    import re
+    estantes = [x for x in piezas if x["tipo"] in ("repisa", "rejilla")]
+    columnas = []
+    for x in sorted(estantes, key=lambda q: q["x"]):
+        for col in columnas:
+            c = col[0]
+            traslape = min(x["x"] + x["ancho"], c["x"] + c["ancho"]) - max(x["x"], c["x"])
+            if traslape > 0.5 * min(x["ancho"], c["ancho"]):
+                col.append(x)
+                break
+        else:
+            columnas.append([x])
+    avisos = []
+    alturas = [float(n.replace(",", ".")) for n in re.findall(r"\d+(?:[.,]\d+)?", _respuesta(ficha, "alturas_repisas"))]
+    iguales = _respuesta(ficha, "repisas_iguales").lower().startswith(("s", "y"))
+    for col in columnas:
+        col.sort(key=lambda q: q["z"])
+        if alturas and len(alturas) == len(col):
+            for q, z in zip(col, sorted(alturas)):
+                q["z"] = round(z, 2)
+            avisos.append(f"Repisas de la columna en x = {col[0]['x']:g} cm: a las alturas de la ficha.")
+        elif iguales and len(col) >= 3:
+            z0, z1 = col[0]["z"], col[-1]["z"]
+            paso = (z1 - z0) / (len(col) - 1)
+            for i, q in enumerate(col):
+                q["z"] = round(z0 + paso * i, 2)
+            avisos.append(f"Repisas de la columna en x = {col[0]['x']:g} cm: repartidas cada {paso:.1f} cm.")
+    return avisos
 
 
 def costo_estimado(plan):
