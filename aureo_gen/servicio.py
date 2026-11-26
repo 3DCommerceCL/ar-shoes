@@ -16,6 +16,9 @@ Trabajos (/data/trabajos/<id>):
 Biblioteca (/data/biblioteca/<id>): muebles, piezas paramétricas, piezas de Meshy y modelos importados, para reusarlos.
   GET /v2/biblioteca · POST /v2/biblioteca (desde un trabajo) · POST /v2/biblioteca/importar · GET …/<id>/archivo?f=…
   POST /v2/biblioteca/<id>/miniatura · DELETE /v2/biblioteca/<id>
+USDZ para la realidad aumentada del iPhone (a_usdz.py, Y arriba, en metros, comprobado contra el GLB):
+  cada mueble terminado sale con resultado/modelo.usdz · POST /v2/trabajos/<id>/usdz (los de antes)
+  POST /v2/biblioteca/<id>/usdz · POST /v2/usdz {glb, nombre, animar} (un GLB cualquiera, sin guardarlo)
 """
 import base64
 import hashlib
@@ -27,6 +30,7 @@ import secrets
 import shutil
 import subprocess
 import sys
+import tempfile
 import threading
 import time
 import traceback
@@ -45,18 +49,42 @@ DATOS = Path(os.environ.get("AUREO_DATOS", "/data"))
 TRABAJOS, BIBLIOTECA = DATOS / "trabajos", DATOS / "biblioteca"
 BLENDER = os.environ.get("BLENDER", "/opt/blender/blender")
 CONSTRUIR = Path(__file__).resolve().parent / "construir.py"
+A_USDZ = Path(__file__).resolve().parent / "a_usdz.py"
 VENTANA = 300
 ID = re.compile(r"^[a-z0-9-]{6,40}$")
 CANDADO = threading.Lock()
 OBRAS = threading.Semaphore(2)          # construcciones a la vez (Blender y Meshy en paralelo)
+CONVERSIONES = threading.Semaphore(2)   # USDZ a la vez (cada uno es un Blender)
 TIPOS_ASSET = ("mueble", "pieza_blender", "pieza_meshy", "importado")
 ENTORNO_BLENDER = {"PATH": os.environ.get("PATH", "/usr/bin:/bin"), "HOME": "/tmp", "LANG": "C.UTF-8", "TMPDIR": "/tmp"}
 
 
-def blender(*args, timeout=900):
+def blender(*args, timeout=900, script=CONSTRUIR):
     """Blender con un entorno limpio (sin OPENAI/MESHY/AUREO en el ambiente) y con tope de tiempo."""
-    return subprocess.run([BLENDER, "-b", "--factory-startup", "--python", str(CONSTRUIR), "--", *map(str, args)],
+    return subprocess.run([BLENDER, "-b", "--factory-startup", "--python", str(script), "--", *map(str, args)],
                           capture_output=True, text=True, timeout=timeout, env=ENTORNO_BLENDER)
+
+
+def hacer_usdz(glb: Path, destino: Path, nombre="", animar=False):
+    """GLB → USDZ (AR Quick Look de iPhone y iPad) con a_usdz.py, que además lo comprueba: medidas, eje vertical,
+    metros y el paquete. Devuelve lo medido; si algo no calza, falla y no deja el archivo."""
+    with CONVERSIONES:
+        tmp = destino.with_name(destino.stem + ".tmp.usdz")
+        args = [glb, tmp, "--nombre", (nombre or "Modelo")[:120]] + (["--animar"] if animar else [])
+        try:
+            r = blender(*args, timeout=600, script=A_USDZ)
+        except subprocess.TimeoutExpired:
+            tmp.unlink(missing_ok=True)
+            raise RuntimeError("Blender tardó demasiado en hacer el USDZ.")
+        linea = next((x for x in (r.stdout + r.stderr).splitlines() if x.startswith("[usdz] {")), "")
+        informe = json.loads(linea[7:]) if linea else {}
+        if r.returncode != 0 or not informe.get("ok") or not tmp.exists():
+            tmp.unlink(missing_ok=True)
+            detalle = "; ".join(informe.get("problemas") or []) or next(
+                (x for x in reversed((r.stdout + r.stderr).splitlines()) if x.strip()), "sin detalle")
+            raise RuntimeError(f"No se pudo hacer el USDZ: {detalle}"[:400])
+        tmp.replace(destino)
+        return informe
 
 
 def ahora():
@@ -85,7 +113,7 @@ def con_archivos(d):
     c = carpeta(d["id"])
     foto = next(iter(c.glob("foto.*")), None)
     return d | {"archivos": {"foto": foto.name if foto else "", "frontal": (c / "frontal.png").exists(),
-                             "superior": (c / "superior.png").exists()}}
+                             "superior": (c / "superior.png").exists(), "usdz": (c / "resultado" / "modelo.usdz").exists()}}
 
 
 def cambiar(id_, **cambios):
@@ -286,9 +314,16 @@ def construir(id_):
     medidas = json.loads((salida / "medidas.json").read_text(encoding="utf-8"))
     for a in medidas.get("avisos", []):
         avance(id_, f"Aviso de Blender: {a}")
+    # 4. el USDZ para la realidad aumentada del iPhone (si falla, el mueble queda igual: se reintenta desde la pantalla)
+    avance(id_, "Preparando el USDZ para verlo en realidad aumentada en iPhone…")
+    usdz = {}
+    try:
+        usdz = hacer_usdz(salida / "modelo.glb", salida / "modelo.usdz", d.get("nombre") or "Mueble")
+    except Exception as e:
+        avance(id_, f"Aviso: {mensaje_humano(e)}")
     cambiar(id_, estado="listo", error=None, costo_usd=round(costo, 4),
             resultado={"piezas": piezas, "medidas": medidas, "bytes": (salida / "modelo.glb").stat().st_size,
-                       "meshy": sorted(hechas)})
+                       "meshy": sorted(hechas), "usdz": usdz.get("bytes", 0)})
     avance(id_, "Listo.")
 
 
@@ -332,6 +367,8 @@ def asset_desde_trabajo(b):
         c = BIBLIOTECA / meta["id"]
         c.mkdir(parents=True)
         shutil.copy2(trabajo / "resultado" / "modelo.glb", c / "modelo.glb")
+        if (trabajo / "resultado" / "modelo.usdz").exists():
+            shutil.copy2(trabajo / "resultado" / "modelo.usdz", c / "modelo.usdz")
     else:
         p = next((x for x in t["plan"]["piezas"] if x["id"] == b["pieza"]), None)
         if not p:
@@ -364,11 +401,7 @@ def asset_desde_trabajo(b):
 
 
 def asset_importado(b):
-    datos = base64.b64decode(re.sub(r"^data:[^,]*,", "", str(b.get("glb") or "")) or b"")
-    if datos[:4] != b"glTF":
-        raise ValueError("El archivo no es un GLB.")
-    if len(datos) > 60_000_000:
-        raise ValueError("El GLB pesa más de 60 MB.")
+    datos = glb_de_cuerpo(b)
     med = b.get("medidas") or {}
     meta = {"id": nuevo_id("modelo"), "tipo": "importado", "nombre": str(b.get("nombre") or "Modelo importado")[:80],
             "categoria": str(b.get("categoria") or "")[:40], "autor": str(b.get("autor") or "")[:80], "creado": ahora(),
@@ -386,7 +419,28 @@ def resumen_asset(a):
     return {k: a.get(k) for k in ("id", "tipo", "nombre", "categoria", "autor", "creado", "medidas", "descripcion", "origen", "piezas")} | {
         "modo": (a.get("plan") or {}).get("modo", ""), "ficha": ((a.get("plan") or {}).get("ficha") or {}).get("tipo", ""),
         "miniatura": (c / "miniatura.jpg").exists(), "cerca": (c / "cerca.png").exists(), "parametrico": bool(a.get("plan")),
-        "bytes": (c / "modelo.glb").stat().st_size if (c / "modelo.glb").exists() else 0}
+        "bytes": (c / "modelo.glb").stat().st_size if (c / "modelo.glb").exists() else 0,
+        "usdz": (c / "modelo.usdz").stat().st_size if (c / "modelo.usdz").exists() else 0}
+
+
+def glb_de_cuerpo(b, tope=60_000_000):
+    datos = base64.b64decode(re.sub(r"^data:[^,]*,", "", str(b.get("glb") or "")) or b"")
+    if datos[:4] != b"glTF":
+        raise ValueError("El archivo no es un GLB.")
+    if len(datos) > tope:
+        raise ValueError(f"El GLB pesa más de {tope // 1_000_000} MB.")
+    return datos
+
+
+def convertir_suelto(b):
+    """Un GLB cualquiera → USDZ, sin guardarlo en ninguna parte (carpeta temporal que se borra al terminar)."""
+    datos = glb_de_cuerpo(b)
+    nombre = str(b.get("nombre") or "Modelo").strip()[:80] or "Modelo"
+    with tempfile.TemporaryDirectory(dir="/tmp") as t:
+        glb, usdz = Path(t) / "entrada.glb", Path(t) / "salida.usdz"
+        glb.write_bytes(datos)
+        informe = hacer_usdz(glb, usdz, nombre, animar=bool(b.get("animar")))
+        return informe | {"usdz": base64.b64encode(usdz.read_bytes()).decode()}
 
 
 # ---------------- HTTP ----------------
@@ -408,9 +462,9 @@ def verificar(cuerpo, ts, firma):
     return "" if hmac.compare_digest(esperado, str(firma or "")) else "firma inválida"
 
 
-ARCHIVO_TRABAJO = re.compile(r"^(foto\.(jpg|png|webp)|entrada\.png|frontal\.png|superior\.png|resultado/modelo\.glb|piezas/[a-z0-9_]+(_cerca\.png|\.glb))$")
-ARCHIVO_ASSET = {"modelo.glb": "model/gltf-binary", "miniatura.jpg": "image/jpeg", "cerca.png": "image/png"}
-TIPOS = {".glb": "model/gltf-binary", ".png": "image/png", ".jpg": "image/jpeg", ".webp": "image/webp"}
+ARCHIVO_TRABAJO = re.compile(r"^(foto\.(jpg|png|webp)|entrada\.png|frontal\.png|superior\.png|resultado/modelo\.(glb|usdz)|piezas/[a-z0-9_]+(_cerca\.png|\.glb))$")
+ARCHIVO_ASSET = {"modelo.glb": "model/gltf-binary", "modelo.usdz": "model/vnd.usdz+zip", "miniatura.jpg": "image/jpeg", "cerca.png": "image/png"}
+TIPOS = {".glb": "model/gltf-binary", ".usdz": "model/vnd.usdz+zip", ".png": "image/png", ".jpg": "image/jpeg", ".webp": "image/webp"}
 
 
 class Manejador(BaseHTTPRequestHandler):
@@ -467,6 +521,8 @@ class Manejador(BaseHTTPRequestHandler):
             return self._trabajos(metodo, partes[2:], q, b)
         if partes[:2] == ["v2", "biblioteca"]:
             return self._biblioteca(metodo, partes[2:], q, b)
+        if partes == ["v2", "usdz"] and metodo == "POST":
+            return self._json(200, convertir_suelto(b))
         return self._json(404, {"error": "Ruta desconocida."})
 
     def do_GET(self):
@@ -516,6 +572,17 @@ class Manejador(BaseHTTPRequestHandler):
         if metodo != "POST":
             return self._json(404, {"error": "Ruta desconocida."})
         ocupado = d["estado"] in ("evaluando", "planificando", "construyendo")
+        if accion == "usdz":
+            # los muebles hechos antes de que existiera el USDZ (o si falló al terminar): se hace ahora, de una vez
+            salida = carpeta(id_) / "resultado"
+            if ocupado or d["estado"] != "listo" or not (salida / "modelo.glb").exists():
+                return self._json(409, {"error": "El mueble tiene que estar terminado."})
+            informe = hacer_usdz(salida / "modelo.glb", salida / "modelo.usdz", d.get("nombre") or "Mueble")
+            with CANDADO:
+                d = leer(id_)
+                d.setdefault("resultado", {})["usdz"] = informe["bytes"]
+                escribir(d)
+            return self._json(200, con_archivos(d))
         if accion == "imagen":
             if ocupado or d["estado"] != "ficha_lista":
                 return self._json(409, {"error": "La imagen se rehace mientras se revisa la ficha."})
@@ -588,6 +655,11 @@ class Manejador(BaseHTTPRequestHandler):
             return self._archivo(c / f, ARCHIVO_ASSET[f])
         if resto[1:] == ["miniatura"] and metodo == "POST":
             poner_miniatura(c, b.get("miniatura"))
+            return self._json(200, resumen_asset(a))
+        if resto[1:] == ["usdz"] and metodo == "POST":
+            if not (c / "modelo.glb").exists():
+                return self._json(409, {"error": "Este modelo no tiene GLB."})
+            hacer_usdz(c / "modelo.glb", c / "modelo.usdz", a.get("nombre") or "Modelo")
             return self._json(200, resumen_asset(a))
         return self._json(404, {"error": "Ruta desconocida."})
 
