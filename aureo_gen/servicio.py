@@ -876,7 +876,9 @@ class Manejador(BaseHTTPRequestHandler):
             for f in sorted(TRABAJOS.glob("*/estado.json"), key=lambda x: x.stat().st_mtime, reverse=True)[:150]:
                 d = json.loads(f.read_text(encoding="utf-8"))
                 lista.append({k: d.get(k) for k in ("id", "nombre", "estado", "autor", "creado", "actualizado", "costo_usd")}
-                             | {"modo": d["entrada"]["modo"], "medidas": d["entrada"]["medidas"]})
+                             | {"modo": d["entrada"]["modo"], "medidas": d["entrada"]["medidas"],
+                                # el tipo de mueble, para filtrar la lista en Jarvis (Iga, 27-11)
+                                "categoria": (d.get("plan") or {}).get("categoria") or d["entrada"].get("categoria") or ""})
             return self._json(200, lista)
         if not resto and metodo == "POST":
             return self._json(201, con_archivos(crear_trabajo(b)))
