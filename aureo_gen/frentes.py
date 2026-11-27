@@ -461,6 +461,8 @@ def cuerpo_hueco(piezas, espesor=1.8, junta=0.3):
                 na = f["ancho"] * util / total
                 fz0, fz1 = max(f["z"], z0), min(f["z"] + f["alto"], z1)
                 _reubicar(piezas, f, x, fz0, max(na, 1), max(fz1 - fz0, 1))
+                if f["tipo"] == "cajon":          # el cajón cabe en la caja, delante de su fondo
+                    f["fondo"] = round(min(f["fondo"], b["y"] + b["fondo"] - espesor - 0.5 - f["y"]), 2)
                 x += na + junta
         avisos.append(f"«{b['nombre']}» era un bloque macizo con {len(dentro)} frente(s) metidos en él: pasa a ser una caja "
                       f"hueca de {espesor:g} cm y los frentes van dentro, con {junta:g} cm de junta.")
@@ -527,6 +529,102 @@ def aros(piezas):
         if nuevo != (a["z"], a["alto"], a["y"], a["fondo"]):
             a["z"], a["alto"], a["y"], a["fondo"] = nuevo
             avisos.append(f"«{a['nombre']}» abraza el mueble por fuera: pasa por encima de la cubierta y por delante y atrás.")
+    return avisos
+
+
+def cuerpo_para_cajones(plan, m):
+    """Una franja medida de cajones o puertas sin un cuerpo que la encierre (ni carcasa ni tablero encima) son frentes
+    sueltos: la IA hizo los 3 cajones del mueble TV como bloques, sin la caja que se ve alrededor en la foto (27-11).
+    Se le pone un bloque del ancho de los frentes y del alto de la franja, del material de los frentes; cuerpo_hueco lo
+    vuelve caja y mete los frentes dentro."""
+    if not m or m.get("organizacion") != "niveles":
+        return []
+    piezas, avisos = plan["piezas"], []
+    for n in m.get("niveles") or []:
+        tipo = {"cajones": "cajon", "puertas": "puerta"}.get(n.get("contenido"))
+        if not tipo:
+            continue
+        aca = [q for q in piezas if q["tipo"] == tipo and q["y"] < 3 and not q.get("padre")
+               and n["z0"] - 1 < q["z"] + q["alto"] / 2 < n["z1"] + 1]
+        if not aca:
+            continue
+        x0, x1 = min(q["x"] for q in aca), max(q["x"] + q["ancho"] for q in aca)
+        arriba = max(q["z"] + q["alto"] for q in aca)
+        con_caja = any(c["tipo"] == "carcasa" and c["x"] <= x0 + 1 and c["x"] + c["ancho"] >= x1 - 1
+                       and c["z"] <= n["z0"] + 1 and c["z"] + c["alto"] >= arriba - 1 for c in piezas)
+        con_tapa = any(t["tipo"] in ("cubierta", "panel", "repisa") and not t.get("padre") and t["alto"] <= 6
+                       and t["ancho"] >= 0.5 * (x1 - x0) and abs(t["z"] - arriba) < 1.5 for t in piezas)
+        if con_caja or con_tapa:
+            continue
+        piezas.append({"id": f"cuerpo_nivel_{n['nivel']}", "nombre": f"Cuerpo de los {n['contenido']}", "tipo": "panel",
+                       "x": round(x0, 2), "y": 0.0, "z": n["z0"], "ancho": round(x1 - x0, 2),
+                       "fondo": plan["medidas"]["fondo"], "alto": round(n["z1"] - n["z0"], 2), "material": aca[0].get("material")})
+        avisos.append(f"Los {n['contenido']} del nivel {n['nivel']} no tenían un cuerpo que los encierre: se les pone su caja.")
+    return avisos
+
+
+def juntas_medidas(piezas, m):
+    """En una franja medida de cajones o puertas, si el plan trae más frentes que los medidos, se juntan los vecinos cuya
+    unión no calza con ninguna junta medida (a 4 cm), y el frente unido se queda con las manillas de los dos (el mueble
+    TV de FurniMesh: el cajón del centro es uno largo con 2 manillas y la IA lo partió en dos; Iga, 27-11)."""
+    if not m or m.get("organizacion") != "niveles":
+        return []
+    avisos = []
+    for n in m.get("niveles") or []:
+        tipo = {"cajones": "cajon", "puertas": "puerta"}.get(n.get("contenido"))
+        cantidad = int(n.get("cantidad") or 0)
+        if not tipo or cantidad < 1:
+            continue
+        aca = sorted([q for q in piezas if q["tipo"] == tipo and q["y"] < 3 and not q.get("padre")
+                      and n["z0"] - 1 < q["z"] + q["alto"] / 2 < n["z1"] + 1], key=lambda q: q["x"])
+        juntas = n.get("divisiones_x") or []
+        # un frente de menos de 8 cm no es un cajón ni una puerta (salió uno de 4 cm cuando la ficha decía 4 cajones y
+        # eran 3): se une al vecino más angosto, y la junta que lo creó no cuenta
+        while len(aca) > 1:
+            angosto = next((q for q in aca if q["ancho"] < 8), None)
+            if not angosto:
+                break
+            k = aca.index(angosto)
+            vecinos = [aca[j] for j in (k - 1, k + 1) if 0 <= j < len(aca)]
+            v = min(vecinos, key=lambda q: q["ancho"])
+            sobra, queda = angosto, v
+            x0, x1 = min(v["x"], angosto["x"]), max(v["x"] + v["ancho"], angosto["x"] + angosto["ancho"])
+            # lo que colgaba del frente angosto (una manilla de 2 cm) no va: era parte del mismo error
+            piezas[:] = [h for h in piezas if h.get("padre") != sobra["id"] and h is not sobra]
+            _reubicar(piezas, queda, x0, queda["z"], x1 - x0, queda["alto"])
+            aca.remove(sobra)
+            juntas = [j for j in juntas if not x0 + 1 < j < x1 - 1]
+            avisos.append(f"«{sobra['nombre']}» medía {sobra['ancho']:g} cm: no es un frente, va con «{queda['nombre']}».")
+        i = 0
+        while len(aca) > cantidad and i < len(aca) - 1:
+            a, b = aca[i], aca[i + 1]
+            union = (a["x"] + a["ancho"] + b["x"]) / 2
+            if any(abs(union - j) < 4 for j in juntas):
+                i += 1
+                continue
+            for h in piezas:
+                if h.get("padre") == b["id"]:
+                    h["padre"] = a["id"]
+            for q in piezas:
+                if q.get("requiere") == b["id"]:
+                    q["requiere"] = a["id"]
+            a["ancho"] = round(b["x"] + b["ancho"] - a["x"], 2)
+            piezas.remove(b)
+            aca.pop(i + 1)
+            avisos.append(f"«{a['nombre']}» y «{b['nombre']}» son un solo {'cajón' if tipo == 'cajon' else 'frente'}: "
+                          f"la medición no ve junta entre ellos (queda con sus manillas).")
+        # cada unión entre frentes va en la junta medida más cercana (a 6 cm), con 0,3 cm de junta: si no, se ve al lado
+        # del aro que la tapa y no detrás
+        if len(aca) == cantidad:
+            for a, b in zip(aca, aca[1:]):
+                union = (a["x"] + a["ancho"] + b["x"]) / 2
+                j = min(juntas, key=lambda x: abs(x - union)) if juntas else None
+                if j is None or not 0.1 < abs(j - union) < 6:
+                    continue
+                fin_b = b["x"] + b["ancho"]
+                _reubicar(piezas, a, a["x"], a["z"], j - 0.15 - a["x"], a["alto"])
+                _reubicar(piezas, b, j + 0.15, b["z"], fin_b - j - 0.15, b["alto"])
+                avisos.append(f"La junta entre «{a['nombre']}» y «{b['nombre']}» va en x = {j:g} cm, donde se midió.")
     return avisos
 
 
@@ -736,7 +834,9 @@ def ajustar(plan, m=None):
         avisos += columnas(plan, m)
         avisos += postes(piezas, m, med["ancho"], med["alto"])
         avisos += sin_costados(piezas, m, med["ancho"], med["alto"])
+        avisos += juntas_medidas(piezas, m)
         avisos += huecos_en_frentes(piezas, m)
+        avisos += cuerpo_para_cajones(plan, m)
     avisos += superpuestas(piezas)
     avisos += insertos(piezas)
     avisos += tableros_en_perfil(plan)
@@ -746,4 +846,6 @@ def ajustar(plan, m=None):
     avisos += frentes_centrados(piezas)
     avisos += manillas(piezas)
     avisos += aros(piezas)
+    if m:          # la caja reparte los frentes en proporción: las juntas vuelven a donde se midieron
+        avisos += juntas_medidas(piezas, m)
     return avisos

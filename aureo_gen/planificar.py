@@ -105,6 +105,8 @@ CÓMO SE ARMA UN MUEBLE DE PANELES (closet, cómoda, mueble de cocina, velador, 
   mueble). Se arma solo el frente, los costados y el piso.
 - Repisas interiores: "repisa" (tablero) o "rejilla" (de alambre, como la de un refrigerador). Si quedan detrás de una
   puerta, "requiere" = id de esa puerta.
+- Un cajón o una puerta puede llevar MÁS DE UNA manilla (un cajón largo con dos): son varias piezas tirador con el
+  mismo "padre", repartidas en su frente. No partas un frente en dos porque tenga dos manillas.
 - Tiradores: tipo "tirador" (forma barra, pomo o perfil) con "padre" = id de la puerta o cajón que mueven, apoyados en su
   cara del frente (y de -3 a 0). La caja del tirador es la barra completa (una barra vertical: ancho ~1,5, alto 10-30).
 - Zócalo, cubierta (tipo "cubierta"), divisiones y travesaños: "panel". Patas: "pata" (forma cilindro, conica o cuadrada).
@@ -656,9 +658,10 @@ TIPOS_MEDIDOS = ("librero", "closet", "comoda", "otro", "escritorio")
 # de alto completo (puerta | nicho | puerta): por pisos de lado a lado no se puede describir y salía «puertas arriba,
 # nichos abajo». Y las patas van aparte del cuerpo: si son patas a la vista o un zócalo, su alto y si suben como postes.
 CONTENIDOS = ["abierto", "puertas", "cajones", "fijo", "zocalo", "patas", "otro"]
-_NIVEL = {"type": "object", "additionalProperties": False, "required": ["alto", "contenido", "divisiones", "cantidad"],
+_NIVEL = {"type": "object", "additionalProperties": False, "required": ["alto", "contenido", "divisiones", "cantidad", "manillas"],
           "properties": {"alto": {"type": "number"}, "contenido": {"type": "string", "enum": CONTENIDOS},
-                         "divisiones": {"type": "array", "items": {"type": "number"}}, "cantidad": {"type": "integer"}}}
+                         "divisiones": {"type": "array", "items": {"type": "number"}}, "cantidad": {"type": "integer"},
+                         "manillas": {"type": "array", "items": {"type": "integer"}}}}
 _PISO = {"type": "object", "additionalProperties": False, "required": ["alto", "contenido", "cantidad"],
          "properties": {"alto": {"type": "number"}, "contenido": {"type": "string", "enum": ["abierto", "puertas", "cajones", "fijo"]},
                         "cantidad": {"type": "integer"}}}
@@ -708,7 +711,12 @@ tableros horizontales (repisas, techo, piso) o un bloque de puertas o de cajones
   izquierdo (0) al derecho (1), sin contar los costados exteriores. Un nivel con 3 nichos tiene 2 divisiones; uno con 2
   nichos, 1; uno sin divisiones, []. Cuenta los nichos de CADA nivel por separado, mirando con cuidado: muchos muebles
   alternan (2, 3, 2, 3) y cada nivel tiene sus propias divisiones en otras posiciones.
-- "cantidad": puertas o cajones de ese nivel (0 si es abierto).
+- "cantidad": puertas o cajones de ese nivel (0 si es abierto). Cuenta los FRENTES por sus juntas (las líneas
+  verticales que separan un frente de otro), NUNCA por las manillas: un cajón largo puede tener 2 manillas. Con puertas
+  o cajones, "divisiones" son esas juntas; una junta puede quedar escondida detrás de un soporte o aro que cruza el
+  frente.
+- "manillas": con puertas o cajones, cuántas manillas tiene cada frente, de izquierda a derecha (por ejemplo [1, 2, 1]:
+  el del centro es un cajón largo con dos); [] si es abierto o fijo.
 Con "columnas", en "columnas" van de IZQUIERDA a DERECHA y "niveles" va vacío. Para cada columna:
 - "ancho": fracción del ancho total (todas suman 1, incluidos los costados).
 - "pisos": lo que tiene esa columna de ARRIBA hacia ABAJO, separado por sus tableros horizontales: cada piso con "alto"
@@ -772,7 +780,8 @@ def encajar_en_perfil(m, perfil, tolerancia=3.0):
         for p in interiores:                                   # de arriba hacia abajo
             if p["tipo"] == "lleno" and primera and arriba:
                 nuevos.append({"contenido": arriba["contenido"], "cantidad": arriba.get("cantidad", 0),
-                               "divisiones_x": list(arriba.get("divisiones_x") or []), "nichos": arriba.get("nichos", 0)})
+                               "divisiones_x": list(arriba.get("divisiones_x") or []), "nichos": arriba.get("nichos", 0),
+                               "manillas": list(arriba.get("manillas") or [])})
                 primera = False
             elif p["tipo"] == "lleno":
                 nuevos.append({"contenido": "fijo", "cantidad": 0, "divisiones_x": [], "nichos": 0})
@@ -818,6 +827,12 @@ def medir_frente(frontal: Path, medidas, log=print, pista="", apoyo=None):
         log(f"No se pudo medir el frente ({e}); se planifica sin la medición.")
         return None
     return convertir_frente(d, medidas)
+
+
+def _manillas(n):
+    """Las manillas por frente que midió la IA, solo si calzan con la cantidad de frentes."""
+    lista = [int(min(max(_num(x), 0), 4)) for x in (n.get("manillas") or [])]
+    return lista if n.get("contenido") in ("cajones", "puertas") and len(lista) == int(n.get("cantidad") or 0) else []
 
 
 def convertir_frente(d, medidas):
@@ -876,7 +891,8 @@ def convertir_frente(d, medidas):
         divs = sorted(round(min(max(_num(f), 0.02), 0.98) * A, 1) for f in (n.get("divisiones") or []))
         salida.append({"nivel": i + 1, "z0": round(max(0, z0), 1), "z1": round(z1, 1), "contenido": n.get("contenido") or "otro",
                        "divisiones_x": divs, "nichos": len(divs) + 1 if n.get("contenido") == "abierto" else 0,
-                       "cantidad": int(n.get("cantidad") or 0)})
+                       "cantidad": int(n.get("cantidad") or 0),
+                       "manillas": _manillas(n)})
         z = z0
     if zb:
         salida.append({"nivel": len(salida) + 1, "z0": 0.0, "z1": zb, "contenido": "zocalo" if tipo_p == "zocalo" else "patas",
@@ -929,6 +945,11 @@ def texto_medicion(m):
         extra = (f", {n['nichos']} nichos, divisiones verticales en x = {', '.join(f'{x:g}' for x in n['divisiones_x'])} cm"
                  if n["contenido"] == "abierto" and n["divisiones_x"] else ", sin divisiones" if n["contenido"] == "abierto" else
                  f", {n['cantidad']} {n['contenido']}" if n["cantidad"] else "")
+        if n["contenido"] in ("cajones", "puertas") and n.get("divisiones_x"):
+            extra += f", juntas entre frentes en x = {', '.join(f'{x:g}' for x in n['divisiones_x'])} cm"
+        if n.get("manillas") and any(k != 1 for k in n["manillas"]):
+            extra += (f", manillas por frente de izquierda a derecha: {', '.join(str(k) for k in n['manillas'])} "
+                      "(un frente con 2 manillas es UNO solo, con dos piezas tirador del mismo padre)")
         lineas.append(f"- Nivel {n['nivel']}: z {n['z0']:g} a {n['z1']:g} cm, {n['contenido']}{extra}.")
     lineas.append("Pon un tablero horizontal (repisa o panel) en el límite entre cada nivel, y en cada nivel abierto sus divisiones.")
     return "\n".join(lineas)

@@ -393,5 +393,64 @@ ok(all(de(plan, i) is None for i in ("costado", "fondo", "piso")), "las paredes 
 ok(de(plan, "division") is not None, "una división de adentro sí va")
 ok(de(plan, "apoyo") is None and de(plan, "barra_lejos") is not None, "el apoyo pegado al aro no va; uno lejos, sí")
 
+print("un cajón largo con dos manillas (mueble TV: 3 cajones, el del centro con 2)")
+m = convertir_frente({"patas": {"tipo": "soportes", "alto": 0.19, "postes": False, "soportes": [0.27, 0.76], "ancho_soporte": 0.025},
+                      "organizacion": "niveles", "columnas": [], "lateral": 0.0,
+                      "niveles": [{"alto": 0.6, "contenido": "cajones", "divisiones": [0.27, 0.76], "cantidad": 3, "manillas": [1, 2, 1]},
+                                  {"alto": 0.4, "contenido": "abierto", "divisiones": [], "cantidad": 0, "manillas": []}]},
+                     {"ancho": 200, "alto": 50})
+ok(m["niveles"][0]["manillas"] == [1, 2, 1], "la medición guarda las manillas de cada frente")
+t = texto_medicion(m)
+ok("manillas por frente de izquierda a derecha: 1, 2, 1" in t and "juntas entre frentes en x = 54, 152" in t, "y el plan las recibe con las juntas")
+mal = convertir_frente({"patas": {"tipo": "ninguno", "alto": 0, "postes": False, "soportes": [], "ancho_soporte": 0},
+                        "organizacion": "niveles", "columnas": [], "lateral": 0.0,
+                        "niveles": [{"alto": 1, "contenido": "cajones", "divisiones": [], "cantidad": 3, "manillas": [1, 2]}]},
+                       {"ancho": 100, "alto": 50})
+ok(mal["niveles"][0]["manillas"] == [], "manillas que no calzan con la cantidad de frentes no se usan")
+plan = {"medidas": {"ancho": 200, "fondo": 47, "alto": 50}, "materiales": [],
+        "piezas": [pieza(f"cajon_{i}", "cajon", 1.8 + 49.1 * i, 0, 30, 48.8, 45, 18) for i in range(4)]
+                  + [pieza(f"tirador_{i}", "tirador", 1.8 + 49.1 * i + 18, -1.5, 38, 13, 1.5, 1.2, padre=f"cajon_{i}", forma="barra")
+                     for i in range(4)]}
+m["niveles"][0]["z0"], m["niveles"][0]["z1"] = 29, 49
+frentes.juntas_medidas(plan["piezas"], m)
+caj = sorted([q for q in plan["piezas"] if q["tipo"] == "cajon"], key=lambda q: q["x"])
+ok(len(caj) == 3, f"los 4 cajones del plan quedan en 3 (quedaron {len(caj)})")
+centro = caj[1]
+ok(sum(1 for q in plan["piezas"] if q.get("padre") == centro["id"]) == 2, "el del centro conserva sus 2 manillas")
+ok(abs(centro["x"] - 54.15) < 0.02 and abs(centro["x"] + centro["ancho"] - 151.85) < 0.02, "y va de la junta medida de la izquierda a la de la derecha")
+ok(frentes.juntas_medidas(plan["piezas"], m) == [], "una segunda vuelta no cambia nada")
+
+print("un frente de 4 cm no es un cajón")
+mm = {"organizacion": "niveles", "niveles": [{"nivel": 1, "z0": 25.7, "z1": 47.9, "contenido": "cajones", "cantidad": 4,
+                                              "divisiones_x": [51.4, 144.6, 148.6], "manillas": []}]}
+plan = {"medidas": {"ancho": 200, "fondo": 47, "alto": 50}, "materiales": [],
+        "piezas": [pieza("cajon_1", "cajon", 0, 0, 25.7, 51.4, 47, 22.2), pieza("cajon_2", "cajon", 51.4, 0, 25.7, 93.2, 47, 22.2),
+                   pieza("cajon_3", "cajon", 144.6, 0, 25.7, 4.0, 47, 22.2), pieza("cajon_4", "cajon", 148.6, 0, 25.7, 51.4, 47, 22.2),
+                   pieza("tirador_3", "tirador", 145.6, -3, 34.8, 2, 3, 1.2, padre="cajon_3", forma="barra"),
+                   pieza("tirador_2a", "tirador", 69.7, -3, 34.8, 12, 3, 1.2, padre="cajon_2", forma="barra"),
+                   pieza("tirador_2b", "tirador", 119.1, -3, 34.8, 12, 3, 1.2, padre="cajon_2", forma="barra")]}
+frentes.juntas_medidas(plan["piezas"], mm)
+caj = sorted([q for q in plan["piezas"] if q["tipo"] == "cajon"], key=lambda q: q["x"])
+ok(len(caj) == 3 and de(plan, "cajon_3") is None and de(plan, "tirador_3") is None, "el de 4 cm y su manilla no van")
+ok(abs(caj[1]["x"] + caj[1]["ancho"] - caj[2]["x"]) < 0.05 and abs(caj[2]["x"] + caj[2]["ancho"] - 200) < 0.05, "su vecino cubre su lugar, sin hueco")
+ok(sum(1 for q in plan["piezas"] if q.get("padre") == caj[1]["id"]) == 2, "y el cajón del centro sigue con sus 2 manillas")
+
+print("cajones sueltos, sin un cuerpo que los encierre")
+mm = {"organizacion": "niveles", "niveles": [{"nivel": 1, "z0": 25.7, "z1": 47.9, "contenido": "cajones", "cantidad": 3,
+                                              "divisiones_x": [53.6, 147.8], "manillas": [1, 2, 1]}]}
+plan = {"medidas": {"ancho": 200, "fondo": 47, "alto": 50}, "materiales": [],
+        "piezas": [pieza("c1", "cajon", 0, 0, 25.7, 53.6, 47, 22.2), pieza("c2", "cajon", 53.6, 0, 25.7, 94.2, 47, 22.2),
+                   pieza("c3", "cajon", 147.8, 0, 25.7, 52.2, 47, 22.2),
+                   pieza("t2a", "tirador", 73.6, -2, 35.9, 13, 2, 1.2, padre="c2", forma="barra"),
+                   pieza("t2b", "tirador", 109.8, -2, 35.9, 13, 2, 1.2, padre="c2", forma="barra")]}
+frentes.ajustar(plan, mm)
+cajas = [q for q in plan["piezas"] if q["tipo"] == "carcasa"]
+ok(len(cajas) == 1 and cajas[0]["z"] == 25.7 and cajas[0]["alto"] == 22.2, "se les pone su caja, del alto de la franja")
+caj = sorted([q for q in plan["piezas"] if q["tipo"] == "cajon"], key=lambda q: q["x"])
+ok(all(q["z"] > 25.7 and q["z"] + q["alto"] < 47.9 and q["fondo"] <= 47 - 1.8 - 0.5 + 0.01 for q in caj), "los cajones van dentro de la caja")
+ok(abs(caj[0]["x"] + caj[0]["ancho"] - 53.45) < 0.02 and abs(caj[2]["x"] - 147.95) < 0.02, "con las juntas donde se midieron")
+antes = copy.deepcopy(plan)
+ok(frentes.ajustar(plan, mm) == [] and plan == antes, "una segunda vuelta no cambia nada")
+
 print("\ntodo bien" if not fallas else f"\n{len(fallas)} fallas")
 sys.exit(1 if fallas else 0)
