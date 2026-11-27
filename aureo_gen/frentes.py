@@ -591,9 +591,8 @@ def cuerpo_para_cajones(plan, m):
                        and t["ancho"] >= 0.5 * (x1 - x0) and abs(t["z"] - arriba) < 1.5 for t in piezas)
         if con_caja or con_tapa:
             continue
-        piezas.append({"id": f"cuerpo_nivel_{n['nivel']}", "nombre": f"Cuerpo de los {n['contenido']}", "tipo": "panel",
-                       "x": round(x0, 2), "y": 0.0, "z": n["z0"], "ancho": round(x1 - x0, 2),
-                       "fondo": plan["medidas"]["fondo"], "alto": round(n["z1"] - n["z0"], 2), "material": aca[0].get("material")})
+        _pieza(piezas, f"cuerpo_nivel_{n['nivel']}", f"Cuerpo de los {n['contenido']}", "panel", x0, 0.0, n["z0"], x1 - x0,
+               plan["medidas"]["fondo"], n["z1"] - n["z0"], aca[0].get("material"))
         avisos.append(f"Los {n['contenido']} del nivel {n['nivel']} no tenían un cuerpo que los encierre: se les pone su caja.")
     return avisos
 
@@ -699,7 +698,8 @@ def _division_tras(piezas, c, frente):
     if d:
         d.update(nueva)
         return []
-    piezas.append({"id": i, "nombre": f"División detrás de «{c['nombre']}»", "tipo": "panel", "material": mat, **nueva})
+    _pieza(piezas, i, f"División detrás de «{c['nombre']}»", "panel", nueva["x"], nueva["y"], nueva["z"], nueva["ancho"],
+           nueva["fondo"], nueva["alto"], mat)
     return [f"Detrás de «{c['nombre']}» va una división fija de madera, entre los frentes."]
 
 

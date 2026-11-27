@@ -481,5 +481,25 @@ sobre = {"medidas": {"ancho": 80, "fondo": 40, "alto": 80}, "materiales": [],
 frentes.ajustar(sobre)
 ok(de(sobre, "puerta")["x"] == 0 and de(sobre, "puerta")["ancho"] == 80, "una puerta sobrepuesta (la caja empieza detrás) no se toca")
 
+print("las piezas que agregan las reglas son piezas completas")
+from aureo_gen.planificar import costo_estimado
+mm = {"organizacion": "niveles", "niveles": [{"nivel": 1, "z0": 25.7, "z1": 47.9, "contenido": "cajones", "cantidad": 3,
+                                              "divisiones_x": [54, 152], "manillas": [1, 2, 1]}]}
+plan = {"medidas": {"ancho": 200, "fondo": 47, "alto": 50}, "materiales": [],
+        "piezas": [pieza("c1", "cajon", 0, 0, 25.7, 54, 47, 22.2), pieza("c2", "cajon", 54, 0, 25.7, 98, 47, 22.2),
+                   pieza("c3", "cajon", 152, 0, 25.7, 48, 47, 22.2),
+                   pieza("aro_i", "pata", 51, -1.5, 0, 6, 50, 50, material="bronce", forma="marco"),
+                   pieza("aro_d", "pata", 149, -1.5, 0, 6, 50, 50, material="bronce", forma="marco")]}
+for q in plan["piezas"]:
+    q["metodo"] = "blender"
+frentes.ajustar(plan, mm)
+nuevas = [q for q in plan["piezas"] if q["id"].startswith(("division_tras_", "cuerpo_nivel_"))]
+ok(len(nuevas) == 3 and all("metodo" in q and "animar" in q for q in nuevas), "la caja y las divisiones nuevas traen todos sus campos")
+try:
+    costo_estimado(plan, [])
+    ok(True, "y el costo estimado se calcula con ellas")
+except Exception as e:
+    ok(False, f"y el costo estimado se calcula con ellas ({e!r})")
+
 print("\ntodo bien" if not fallas else f"\n{len(fallas)} fallas")
 sys.exit(1 if fallas else 0)
