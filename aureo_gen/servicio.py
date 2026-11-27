@@ -166,7 +166,9 @@ def con_archivos(d):
     c = carpeta(d["id"])
     foto = next(iter(c.glob("foto.*")), None)
     return d | {"archivos": {"foto": foto.name if foto else "", "frontal": (c / "frontal.png").exists(),
-                             "superior": (c / "superior.png").exists(), "usdz": (c / "resultado" / "modelo.usdz").exists()},
+                             "superior": (c / "superior.png").exists(),
+                             "lateral": (c / "lateral.png").exists(), "tres_cuartos": (c / "tres_cuartos.png").exists(),
+                             "usdz": (c / "resultado" / "modelo.usdz").exists()},
                 "modeladas": modeladas(d["id"])}
 
 
@@ -470,6 +472,8 @@ def pieza_a_biblioteca(id_, p, plan=None, autor="", auto=False, nombre="", categ
     solo y lo guardado a mano no se duplican. Lo que se guardó solo y alguien borró no vuelve a entrar solo; guardarlo a
     mano sí lo vuelve a poner. -> el asset, o None cuando era automático y ya estaba (o se borró)."""
     pid = p.get("igual_a") or p["id"]
+    if auto and es_desde_foto(leer(id_) or {}):
+        return None
     dir_piezas = carpeta(id_) / "piezas"
     glb, crudo = dir_piezas / f"{pid}.glb", dir_piezas / f"{pid}_meshy.glb"
     if not glb.exists():
@@ -502,6 +506,33 @@ def pieza_a_biblioteca(id_, p, plan=None, autor="", auto=False, nombre="", categ
     return meta
 
 
+def es_desde_foto(d):
+    """Un trabajo que vino de «desde una foto» (demo-aureo): su única pieza de Meshy es el mueble entero."""
+    return bool((d.get("origen") or {}).get("demo_aureo"))
+
+
+def quitar_muebles_de_la_biblioteca():
+    """Hasta el 27-11 la importación de piezas metía como «Mueble completo (Meshy)» el mueble entero de los trabajos de
+    «desde una foto». Se quitan las que entraron solas (auto) desde uno de esos trabajos; lo guardado a mano se respeta.
+    -> cuántas se quitaron."""
+    n = 0
+    for f in BIBLIOTECA.glob("*/asset.json"):
+        a = json.loads(f.read_text(encoding="utf-8"))
+        o = a.get("origen") or {}
+        if a.get("tipo") != "pieza_meshy" or not o.get("auto") or not o.get("trabajo"):
+            continue
+        d = leer(o["trabajo"])
+        if not d or not es_desde_foto(d):
+            continue
+        shutil.rmtree(f.parent)
+        with CANDADO:
+            d = leer(o["trabajo"])
+            (d.get("en_biblioteca") or {}).pop(o.get("pieza") or "", None)
+            escribir(d)
+        n += 1
+    return n
+
+
 def importar_piezas_hechas():
     """Las piezas que Meshy hizo antes de que se guardaran solas (26-11-2026) entran a la biblioteca una vez, con el
     nombre que tienen en su mueble. Una que ya se había guardado a mano (sin la pieza anotada) se reconoce por trabajo y
@@ -512,6 +543,8 @@ def importar_piezas_hechas():
         id_, pid = crudo.parent.parent.name, crudo.name[:-len("_meshy.glb")]
         d = leer(id_)
         if not d or d.get("estado") in ("evaluando", "planificando", "construyendo") or not (crudo.parent / f"{pid}.glb").exists():
+            continue
+        if es_desde_foto(d):     # el mueble entero de «desde una foto» ya está en Mis muebles: no es una pieza
             continue
         marca = huella(crudo)
         if ((d.get("en_biblioteca") or {}).get(pid) or {}).get("huella") == marca:
@@ -755,7 +788,7 @@ def verificar(cuerpo, ts, firma):
     return "" if hmac.compare_digest(esperado, str(firma or "")) else "firma inválida"
 
 
-ARCHIVO_TRABAJO = re.compile(r"^(foto\.(jpg|png|webp)|entrada\.png|frontal\.png|superior\.png|resultado/modelo\.(glb|usdz)|piezas/[a-z0-9_]+(_cerca\.png|\.glb))$")
+ARCHIVO_TRABAJO = re.compile(r"^(foto\.(jpg|png|webp)|entrada\.png|frontal\.png|superior\.png|lateral\.png|tres_cuartos\.png|resultado/modelo\.(glb|usdz)|piezas/[a-z0-9_]+(_cerca\.png|\.glb))$")
 ARCHIVO_ASSET = {"modelo.glb": "model/gltf-binary", "modelo.usdz": "model/vnd.usdz+zip", "miniatura.jpg": "image/jpeg", "cerca.png": "image/png"}
 TIPOS = {".glb": "model/gltf-binary", ".usdz": "model/vnd.usdz+zip", ".png": "image/png", ".jpg": "image/jpeg", ".webp": "image/webp"}
 
@@ -1027,6 +1060,9 @@ def main():
     BIBLIOTECA.mkdir(parents=True, exist_ok=True)
     reconciliar()
     try:
+        n = quitar_muebles_de_la_biblioteca()
+        if n:
+            print(f"biblioteca: {n} mueble(s) completo(s) de «desde una foto» salieron de las piezas", flush=True)
         n = importar_piezas_hechas()
         if n:
             print(f"biblioteca: {n} pieza(s) de Meshy ya hechas entraron a la biblioteca", flush=True)
