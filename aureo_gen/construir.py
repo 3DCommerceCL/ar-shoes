@@ -345,8 +345,23 @@ def eje_largo(p):
     return max(d, key=d.get)
 
 
+def t_marco(p):
+    """Un aro rectangular de pletina que abraza el mueble (el mueble TV de FurniMesh, 27-11): sube por delante, pasa
+    sobre la cubierta, baja por atrás y cierra por el piso. La caja de la pieza es el aro por fuera; "espesor" es el
+    grueso de la pletina (cm) y "ancho" lo que se ve de frente."""
+    (x0, x1), (y0, y1), (z0, z1) = rangos(p)
+    e = max(0.006, min(0.04, (p.get("espesor") or 1.5) / 100, (y1 - y0) / 3, (z1 - z0) / 3))
+    m, i = mat(p), p["id"]
+    return bu.unir(i, [bu.caja(i + "_frente", (x0, x1), (y0, y0 + e), (z0, z1), m, 0.001),
+                       bu.caja(i + "_atras", (x0, x1), (y1 - e, y1), (z0, z1), m, 0.001),
+                       bu.caja(i + "_arriba", (x0, x1), (y0 + e, y1 - e), (z1 - e, z1), m, 0.001),
+                       bu.caja(i + "_abajo", (x0, x1), (y0 + e, y1 - e), (z0, z0 + e), m, 0.001)])
+
+
 def t_pata(p):
     forma = p.get("forma") or "cilindro"
+    if forma == "marco":
+        return t_marco(p)
     if forma == "cuadrada":
         return bu.caja(p["id"], *rangos(p), mat(p), 0.001, uv(p))
     return cilindro_en(p["id"], *rangos(p), mat(p), "z", 0.65 if forma == "conica" else None)

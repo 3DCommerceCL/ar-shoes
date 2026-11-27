@@ -191,5 +191,194 @@ m = convertir_frente({"lateral": 0.02, "niveles": [{"alto": 0.9, "contenido": "p
                      {"ancho": 80, "alto": 100})
 ok(m["patas"]["tipo"] == "zocalo" and m["patas"]["alto_cm"] == 10 and m["niveles"][-1]["z1"] == 10, "el zócalo pasa a patas.zocalo")
 
+print("sobre soportes hacia adentro (mueble TV de FurniMesh: dos marcos de bronce, sin costados)")
+m = convertir_frente({"patas": {"tipo": "soportes", "alto": 11 / 50, "postes": True, "soportes": [0.24, 0.76]},
+                      "organizacion": "niveles", "columnas": [], "lateral": 0.0,
+                      "niveles": [{"alto": 0.5, "contenido": "cajones", "divisiones": [0.25, 0.5, 0.75], "cantidad": 4},
+                                  {"alto": 0.5, "contenido": "abierto", "divisiones": [], "cantidad": 0}]},
+                     {"ancho": 200, "alto": 50})
+ok(m["patas"]["tipo"] == "soportes" and m["patas"]["soportes_x"] == [48.0, 152.0], "los soportes quedan en cm")
+ok(m["patas"]["postes"] is False, "con soportes no hay postes, aunque la medición diga que sí")
+t = texto_medicion(m)
+ok("NO pongas costados" in t and "48, 152" in t and "MARCO" not in t, "el plan recibe dónde van y que no lleva costados")
+plan = {"medidas": {"ancho": 200, "fondo": 47, "alto": 50}, "materiales": [],
+        "piezas": [pieza("poste_fl", "pata", 0, 0, 0, 4, 47, 48), pieza("poste_fr", "pata", 196, 0, 0, 4, 47, 48),
+                   pieza("costado_cajones", "panel", 0, 0, 30.5, 2, 47, 17.5),
+                   pieza("soporte_izq", "panel", 46, 0, 0, 4, 47, 48, material="bronce"),
+                   pieza("repisa", "repisa", 0, 0, 11, 200, 47, 2), pieza("cubierta", "cubierta", 0, 0, 48, 200, 47, 2)]}
+frentes.ajustar(plan, m)
+ok(de(plan, "poste_fl") is None and de(plan, "poste_fr") is None, "salen los postes de los extremos")
+ok(de(plan, "soporte_izq") is not None and de(plan, "costado_cajones") is not None and de(plan, "repisa") is not None,
+   "quedan los soportes, el costado del cuerpo de cajones y la repisa")
+m2 = convertir_frente({"patas": {"tipo": "soportes", "alto": 0.2, "postes": False, "soportes": []}, "organizacion": "niveles",
+                       "columnas": [], "lateral": 0.0, "niveles": [{"alto": 1, "contenido": "abierto", "divisiones": [], "cantidad": 0}]},
+                      {"ancho": 100, "alto": 50})
+ok(m2["patas"]["tipo"] == "patas", "soportes sin posiciones vale como patas")
+
+print("frentes con huecos en una franja de cajones")
+m = {"organizacion": "niveles", "niveles": [{"nivel": 1, "z0": 29, "z1": 50, "contenido": "cajones", "divisiones_x": [], "cantidad": 3}]}
+plan = {"medidas": {"ancho": 150, "fondo": 40, "alto": 50}, "materiales": [],
+        "piezas": [pieza("cajon_1", "cajon", 0, 0, 29, 45, 38, 18), pieza("cajon_2", "cajon", 55, 0, 29, 40, 38, 18),
+                   pieza("cajon_3", "cajon", 105, 0, 29, 45, 38, 18), pieza("tirador_2", "tirador", 69, -2.5, 37, 12, 2.5, 1.2, padre="cajon_2"),
+                   pieza("pletina", "panel", 48, -1.5, 0, 3, 1.5, 50, material="bronce"),
+                   pieza("cubierta", "cubierta", 0, 0, 47, 150, 40, 3)]}
+frentes.huecos_en_frentes(plan["piezas"], m)
+c = sorted([q for q in plan["piezas"] if q["tipo"] == "cajon"], key=lambda q: q["x"])
+ok(abs(c[0]["x"]) < 0.01 and abs(c[-1]["x"] + c[-1]["ancho"] - 150) < 0.01, "los cajones van de borde a borde")
+ok(all(abs(b["x"] - a["x"] - a["ancho"] - 0.3) < 0.02 for a, b in zip(c, c[1:])), "entre cajones queda solo la junta")
+t = de(plan, "tirador_2")
+ok(abs(t["x"] + 6 - (c[1]["x"] + c[1]["ancho"] / 2)) < 0.5, "el tirador sigue al centro de su cajón")
+ok(frentes.huecos_en_frentes(plan["piezas"], m) == [], "una segunda vuelta no cambia nada")
+plan["piezas"].append(pieza("nicho_panel", "panel", 46, 0, 29, 8, 1.8, 18))
+plan["piezas"][0]["ancho"] = 40
+ok(frentes.huecos_en_frentes(plan["piezas"], m) == [], "un hueco tapado por un panel del frente se respeta")
+
+print("aros de pletina (forma marco) que abrazan el mueble")
+m = convertir_frente({"patas": {"tipo": "soportes", "alto": 0.2, "postes": False, "soportes": [0.25, 0.75], "ancho_soporte": 0.025},
+                      "organizacion": "niveles", "columnas": [], "lateral": 0.0,
+                      "niveles": [{"alto": 1, "contenido": "cajones", "divisiones": [], "cantidad": 4}]}, {"ancho": 200, "alto": 50})
+ok(m["patas"]["soportes_ancho"] == 5.0 and "de 5 cm de ancho" in texto_medicion(m), "el ancho de la pletina llega al plan")
+ok('forma "marco"' in texto_medicion(m), "el plan sabe que un aro que abraza el mueble es una pata «marco»")
+plan = {"medidas": {"ancho": 200, "fondo": 47, "alto": 50}, "materiales": [],
+        "piezas": [pieza("cubierta", "cubierta", 0, 0, 47, 200, 47, 2),
+                   pieza("aro_izq", "pata", 47.5, -1.5, 0, 5, 50, 51, material="bronce", forma="marco"),
+                   pieza("taco", "panel", 48, 10, 20, 3, 5, 5)]}
+frentes.ajustar(plan, m)
+a = de(plan, "aro_izq")
+ok(a is not None and a["alto"] == 51, "el aro no se recorta bajo la cubierta")
+ok(de(plan, "taco") is not None, "lo que queda dentro del aro no se borra: el aro es hueco")
+
+plan = {"medidas": {"ancho": 200, "fondo": 47, "alto": 50}, "materiales": [],
+        "piezas": [pieza("caja", "carcasa", 0, 0, 25, 200, 47, 25), pieza("repisa", "repisa", 0, 0, 9, 200, 47, 4),
+                   pieza("aro", "pata", 50, 0, 1, 5, 47, 49, material="bronce", forma="marco")]}
+frentes.ajustar(plan)
+a = de(plan, "aro")
+ok(a["z"] == 0 and a["z"] + a["alto"] >= 51.5 and a["y"] <= -1.5 and a["y"] + a["fondo"] >= 48.5,
+   "el aro arranca en el piso y pasa por encima, delante y detrás del cuerpo (no en el mismo plano)")
+from aureo_gen import color_foto
+import numpy as np, tempfile, pathlib
+from PIL import Image
+img = np.full((520, 2040, 3), 255, np.uint8)
+img[20:250, 20:2020] = 40      # cuerpo de cajones: z 25 a 48 (alto 50 = 500 px desde la fila 20)
+img[330:420, 20:2020] = 40     # repisa: z 10 a 19
+img[0:20, 500:550] = 180       # el aro asoma arriba, angosto
+img[420:520, 500:550] = 180    # y baja al piso
+f = pathlib.Path(tempfile.mkdtemp()) / "frontal.png"
+Image.fromarray(img).save(f)
+pf = color_foto.perfil_vertical(f, 52)
+ok(pf and [x["tipo"] for x in pf] == ["abierto", "lleno", "abierto", "lleno", "abierto"], "el perfil ve dos franjas llenas y tres abiertas")
+ok(pf and abs(pf[3]["z0"] - 10) < 0.6 and abs(pf[1]["z0"] - 27) < 0.6, "y las ubica en cm desde el piso")
+mm = {"organizacion": "niveles", "niveles": [{"nivel": 1, "z0": 25, "z1": 50, "contenido": "cajones", "cantidad": 4, "divisiones_x": []}],
+      "patas": {"tipo": "soportes", "alto_cm": 23.0}}
+from aureo_gen.planificar import encajar_en_perfil
+av = encajar_en_perfil(mm, pf)
+ok(mm["patas"]["alto_cm"] == pf[3]["z0"] and abs(mm["niveles"][0]["z0"] - pf[1]["z0"]) < 0.01, "las patas y los bordes se corren al perfil")
+macizo = pathlib.Path(tempfile.mkdtemp()) / "m.png"
+Image.fromarray(np.where(np.arange(520)[:, None, None] < 500, 40, 255).astype(np.uint8).repeat(2040, 1).repeat(3, 2)).save(macizo)
+ok(color_foto.perfil_vertical(macizo, 50) is None, "un mueble macizo no tiene perfil (no hay nada que corregir)")
+
+print("niveles medidos a ojo que no calzan con el perfil de píxeles")
+pf = [{"tipo": "abierto", "z0": 47.9, "z1": 50.0}, {"tipo": "lleno", "z0": 24.9, "z1": 47.9},
+      {"tipo": "abierto", "z0": 18.9, "z1": 24.9}, {"tipo": "lleno", "z0": 9.3, "z1": 18.9}, {"tipo": "abierto", "z0": 0.0, "z1": 9.3}]
+mm = {"organizacion": "niveles", "patas": {"tipo": "soportes", "alto_cm": 23.0},
+      "niveles": [{"nivel": 1, "z0": 35.1, "z1": 50, "contenido": "cajones", "cantidad": 4, "divisiones_x": [50, 100, 150]},
+                  {"nivel": 2, "z0": 28.6, "z1": 35.1, "contenido": "abierto", "cantidad": 0, "divisiones_x": []},
+                  {"nivel": 3, "z0": 23, "z1": 28.6, "contenido": "fijo", "cantidad": 0, "divisiones_x": []},
+                  {"nivel": 4, "z0": 0, "z1": 23, "contenido": "patas", "cantidad": 0, "divisiones_x": []}]}
+from aureo_gen.planificar import encajar_en_perfil
+encajar_en_perfil(mm, pf)
+ok([(n["contenido"], n["z0"], n["z1"]) for n in mm["niveles"]] ==
+   [("cajones", 24.9, 47.9), ("abierto", 18.9, 24.9), ("fijo", 9.3, 18.9), ("patas", 0.0, 9.3)], "se rearman desde las franjas")
+ok(mm["niveles"][0]["cantidad"] == 4 and mm["niveles"][0]["divisiones_x"] == [50, 100, 150],
+   "y el contenido de arriba es el que vio la IA")
+ok(mm["patas"]["alto_cm"] == 9.3 and mm.get("sobresale_cm") == 2.1, "patas y lo que sobresale, de los píxeles")
+bien = {"organizacion": "niveles", "patas": {"tipo": "soportes", "alto_cm": 9.0},
+        "niveles": [{"nivel": 1, "z0": 26, "z1": 48, "contenido": "cajones", "cantidad": 4, "divisiones_x": []},
+                    {"nivel": 2, "z0": 18, "z1": 26, "contenido": "abierto", "cantidad": 0, "divisiones_x": []},
+                    {"nivel": 3, "z0": 9, "z1": 18, "contenido": "fijo", "cantidad": 0, "divisiones_x": []}]}
+encajar_en_perfil(bien, pf)
+ok([(n["z0"], n["z1"]) for n in bien["niveles"]] == [(24.9, 47.9), (18.9, 24.9), (9.3, 18.9)],
+   "si calzan, solo se corren los bordes")
+
+print("tableros donde la imagen muestra el fondo")
+plan = {"medidas": {"ancho": 200, "fondo": 47, "alto": 50}, "materiales": [],
+        "perfil": [{"tipo": "abierto", "z0": 47.9, "z1": 50.0}, {"tipo": "lleno", "z0": 24.9, "z1": 47.9},
+                   {"tipo": "abierto", "z0": 18.9, "z1": 24.9}, {"tipo": "lleno", "z0": 9.3, "z1": 18.9},
+                   {"tipo": "abierto", "z0": 0.0, "z1": 9.3}],
+        "piezas": [pieza("repisa_inf", "repisa", 0, 0, 0, 200, 47, 4.2), pieza("repisa_sup", "repisa", 0, 0, 14.7, 200, 47, 4.2),
+                   pieza("cubierta", "cubierta", 0, 0, 46.1, 200, 47, 1.8), pieza("taco", "panel", 0, 0, 2, 20, 47, 3)]}
+frentes.ajustar(plan)
+ok(de(plan, "repisa_inf")["z"] == 9.3, "la repisa que estaba en el piso sube a la franja llena")
+ok(de(plan, "repisa_sup")["z"] == 14.7 and de(plan, "cubierta")["z"] == 46.1, "lo que ya estaba en una franja llena no se mueve")
+ok(de(plan, "taco")["z"] == 2, "lo angosto no cuenta como tablero")
+
+print("cajón corrido hacia arriba en su hueco (mueble TV: 0,9 cm abajo y 0 arriba)")
+plan = {"medidas": {"ancho": 200, "fondo": 47, "alto": 50}, "materiales": [],
+        "piezas": [pieza("piso", "panel", 1.8, 0, 24.0, 196.4, 47, 1.8), pieza("cubierta", "cubierta", 1.8, 0, 46.1, 196.4, 47, 1.8),
+                   pieza("cajon_1", "cajon", 1.8, 0, 26.7, 47.6, 43.4, 19.4),
+                   pieza("tirador_1", "tirador", 11.9, -1.5, 35.6, 23.8, 1.5, 1.2, padre="cajon_1", forma="barra"),
+                   pieza("puerta_sobre", "puerta", 60, 0, 23.6, 40, 1.8, 22.5)]}
+frentes.ajustar(plan)
+c = de(plan, "cajon_1")
+ok(abs(c["z"] - 26.1) < 0.01 and abs(c["z"] + c["alto"] - 45.8) < 0.01, "el cajón queda con 0,3 cm de junta arriba y abajo")
+t = de(plan, "tirador_1")
+ok(abs((t["z"] + t["alto"] / 2) - (c["z"] + c["alto"] / 2)) < 0.3, "el tirador sigue al centro del cajón")
+ok(de(plan, "puerta_sobre")["z"] == 23.6, "una puerta sobrepuesta (tapa el canto del piso) no se toca")
+antes = copy.deepcopy(plan)
+ok(frentes.ajustar(plan) == [] and plan == antes, "una segunda vuelta no cambia nada")
+
+print("cuerpo macizo con cajones metidos en él")
+plan = {"medidas": {"ancho": 200, "fondo": 47, "alto": 50}, "materiales": [],
+        "piezas": [pieza("cuerpo", "panel", 0, 0, 25.7, 200, 47, 22.2)]
+                  + [pieza(f"cajon_{i}", "cajon", 50 * i, 0, 25.7, 50, 45, 22.2) for i in range(4)]
+                  + [pieza("tirador_0", "tirador", 15, -2, 35.9, 20, 2, 1.2, padre="cajon_0", forma="barra"),
+                     pieza("repisa", "repisa", 0, 0, 9.3, 200, 47, 9.8)]}
+frentes.ajustar(plan)
+c = de(plan, "cuerpo")
+ok(c["tipo"] == "carcasa" and c["espesor"] == 1.8, "el bloque pasa a caja hueca")
+caj = sorted([q for q in plan["piezas"] if q["tipo"] == "cajon"], key=lambda q: q["x"])
+ok(abs(caj[0]["x"] - 2.1) < 0.03 and abs(caj[-1]["x"] + caj[-1]["ancho"] - 197.9) < 0.03, "los cajones quedan dentro de los costados")
+ok(all(abs(q["z"] - 27.8) < 0.01 and abs(q["z"] + q["alto"] - 45.8) < 0.01 for q in caj), "con la misma junta arriba y abajo")
+ok(all(abs(b["x"] - a["x"] - a["ancho"] - 0.3) < 0.02 for a, b in zip(caj, caj[1:])), "y entre ellos")
+ok(de(plan, "repisa")["tipo"] == "repisa", "la repisa gruesa sin frentes no se toca")
+antes = copy.deepcopy(plan)
+ok(frentes.ajustar(plan) == [] and plan == antes, "una segunda vuelta no cambia nada")
+
+print("la cara de arriba de un tablero, vista desde un poco más alto, no es grosor")
+img = np.full((500, 2000, 3), 255, np.uint8)
+img[20:250, :] = 60             # cuerpo: z 25 a 48
+img[310:410, :] = 48            # repisa: z 9 a 19 ...
+img[310:337, :] = 75            # ... con su cara de arriba más clara (27 px)
+img[310, :] = 40                # y la línea oscura del canto
+f = pathlib.Path(tempfile.mkdtemp()) / "frontal.png"
+Image.fromarray(img).save(f)
+pf = color_foto.perfil_vertical(f, 50)
+rep = [b for b in pf if b["tipo"] == "lleno"][-1]
+ok(abs(rep.get("cara_arriba", 0) - 27 * 50 / 390) < 0.3, "se mide la faja clara de arriba de la repisa")  # 390 px = 50 cm
+ok("CARA DE ARRIBA" in color_foto.texto_perfil(pf), "y el plan sabe que no es grosor")
+plan = {"medidas": {"ancho": 200, "fondo": 47, "alto": 50}, "materiales": [], "perfil": pf,
+        "piezas": [pieza("repisa", "repisa", 0, 0, rep["z0"], 200, 47, rep["z1"] - rep["z0"])]}
+frentes.ajustar(plan)
+r = de(plan, "repisa")
+ok(abs(r["alto"] - (rep["z1"] - rep["z0"] - rep["cara_arriba"])) < 0.01 and r["z"] == rep["z0"], "la repisa queda con el grosor de su frente")
+antes = copy.deepcopy(plan)
+ok(frentes.ajustar(plan) == [] and plan == antes, "una segunda vuelta no cambia nada")
+
+print("el frente de una repisa medido en la esquina, antes de la diagonal de la profundidad")
+img = np.full((520, 2040, 3), 255, np.uint8)
+img[20:250, 20:2020] = 60                    # cuerpo de frente, sin perspectiva (400 px = 50 cm: 8 px = 1 cm)
+img[380:420, 20:2020] = 48                   # frente de la repisa: 40 px = 5 cm
+for c in range(20, 2020):                    # la cara de arriba, en diagonal desde cada esquina hasta 6 cm
+    sube = min(60, min(c - 20, 2019 - c) * 3)
+    img[380 - sube:380, c] = 70
+f = pathlib.Path(tempfile.mkdtemp()) / "frontal.png"
+Image.fromarray(img).save(f)
+pf = color_foto.perfil_vertical(f, 50)
+rep = [b for b in pf if b["tipo"] == "lleno"][-1]
+grosor = rep["z1"] - rep["z0"] - rep.get("cara_arriba", 0)
+ok(abs(grosor - 5.0) < 0.3, f"el frente mide 5 cm en la esquina (midió {grosor:.1f})")
+cuerpo = [b for b in pf if b["tipo"] == "lleno"][0]
+ok(not cuerpo.get("cara_arriba"), "un cuerpo sin diagonal no tiene cara de arriba")
+
 print("\ntodo bien" if not fallas else f"\n{len(fallas)} fallas")
 sys.exit(1 if fallas else 0)

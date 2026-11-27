@@ -323,7 +323,8 @@ def superpuestas(piezas):
     fijas = [p for p in piezas if p["tipo"] in FIJAS and not p.get("animar") and not p.get("padre") and not p.get("codigo")]
     # una carcasa es hueca: lo que va adentro (divisiones, repisas) no está tapado aunque su caja lo contenga (así se
     # quitaron las divisiones del buffet Moscú el 27-11)
-    macizas = [b for b in fijas if b["tipo"] != "carcasa"]
+    # y un aro de pletina (forma "marco") también es hueco: abraza el mueble, no lo tapa
+    macizas = [b for b in fijas if b["tipo"] != "carcasa" and b.get("forma") != "marco"]
     tapadas = [a["id"] for a in fijas if a["id"] not in con_hijos and a["tipo"] != "carcasa"
                and any(b is not a and _dentro(a, b) and (b["ancho"] * b["fondo"] * b["alto"] > a["ancho"] * a["fondo"] * a["alto"] or b["id"] < a["id"])
                        for b in macizas)]
@@ -331,7 +332,8 @@ def superpuestas(piezas):
         avisos.append(f"Se quitó «{i}»: quedaba dentro de otra pieza.")
     for c in [p for p in piezas if p["tipo"] == "cubierta"]:
         for p in piezas:
-            if p is c or p["tipo"] not in ("panel", "pata", "carcasa") or p.get("animar") or p["alto"] <= 8:
+            if (p is c or p["tipo"] not in ("panel", "pata", "carcasa") or p.get("animar") or p["alto"] <= 8
+                    or p.get("forma") == "marco"):          # el aro pasa por encima de la cubierta, a propósito
                 continue
             arriba = p["z"] + p["alto"]
             cruza = (min(p["x"] + p["ancho"], c["x"] + c["ancho"]) - max(p["x"], c["x"]) > 0.1
@@ -343,6 +345,200 @@ def superpuestas(piezas):
 
 
 # ---------------- mueble de marco ----------------
+def tableros_en_perfil(plan):
+    """Un tablero ancho (repisa, panel, cubierta) que cae donde la imagen limpia muestra el fondo (una franja abierta del
+    perfil medido por píxeles) está mal ubicado: se corre a la franja llena más cercana, pegado a su borde (el mueble TV
+    de FurniMesh: la IA puso la repisa de abajo en el piso y en la imagen hay 9 cm de aire bajo ella)."""
+    perfil = plan.get("perfil") or []
+    llenas = [b for b in perfil if b["tipo"] == "lleno"]
+    if not llenas:
+        return []
+    A = plan["medidas"]["ancho"]
+    avisos = []
+    for t in plan["piezas"]:
+        if t["tipo"] not in ("repisa", "panel", "cubierta") or t.get("padre") or t["ancho"] < 0.6 * A or t["alto"] > 6:
+            continue
+        z0, z1 = t["z"], t["z"] + t["alto"]
+        dentro = sum(max(0.0, min(z1, b["z1"]) - max(z0, b["z0"])) for b in perfil if b["tipo"] == "abierto")
+        if dentro < 0.6 * t["alto"]:
+            continue
+        b = min(llenas, key=lambda b: min(abs(b["z0"] - z1), abs(b["z1"] - z0)))
+        nuevo = b["z0"] if z1 <= b["z0"] + 0.01 else round(b["z1"] - t["alto"], 2)
+        if abs(nuevo - t["z"]) > 0.05:
+            avisos.append(f"«{t['nombre']}» estaba donde la imagen muestra el fondo (z {t['z']:g}); va a z {nuevo:g}.")
+            t["z"] = nuevo
+    # un tablero que llena toda su franja (la repisa sola) no se come la cara de arriba: esa faja clara es su cubierta
+    # vista desde un poco más alto, no grosor
+    for t in plan["piezas"]:
+        if t["tipo"] not in ("repisa", "panel") or t.get("padre") or t["ancho"] < 0.6 * A:
+            continue
+        b = next((b for b in llenas if b.get("cara_arriba") and abs(t["z"] - b["z0"]) < 0.6
+                  and abs(t["z"] + t["alto"] - b["z1"]) < 0.6), None)
+        if not b:
+            continue
+        grueso = round(b["z1"] - b["z0"] - b["cara_arriba"], 2)
+        if grueso >= 1.5 and abs(grueso - t["alto"]) > 0.05:
+            avisos.append(f"«{t['nombre']}»: {grueso:g} cm de grosor; los {b['cara_arriba']:g} cm de más arriba en la imagen "
+                          "son su cubierta vista desde un poco más alto.")
+            t["z"], t["alto"] = b["z0"], grueso
+    return avisos
+
+
+def cuerpo_hueco(piezas, espesor=1.8, junta=0.3):
+    """Un bloque macizo (panel grueso en las tres medidas) con cajones o puertas metidos en él es el cuerpo que los
+    guarda: pasa a ser una carcasa hueca, abierta al frente, y sus frentes quedan dentro, con la misma junta a cada lado.
+    Así se ve el marco de madera alrededor de los cajones, y al abrirlos hay espacio detrás (el mueble TV de FurniMesh,
+    27-11: la IA hizo el cuerpo de 200 × 47 × 22 cm macizo y los cajones encima de él)."""
+    avisos = []
+    frentes = [f for f in piezas if f["tipo"] in ("cajon", "puerta") and f["y"] < 3 and not f.get("padre")]
+    for b in [q for q in piezas if q["tipo"] == "panel" and not q.get("padre") and not q.get("animar")
+              and min(q["ancho"], q["fondo"], q["alto"]) > 6]:
+        dentro = [f for f in frentes if b["x"] - 0.1 <= f["x"] + f["ancho"] / 2 <= b["x"] + b["ancho"] + 0.1
+                  and b["z"] - 0.1 <= f["z"] + f["alto"] / 2 <= b["z"] + b["alto"] + 0.1]
+        if not dentro:
+            continue
+        b["tipo"], b["espesor"] = "carcasa", espesor
+        x0, x1 = b["x"] + espesor + junta, b["x"] + b["ancho"] - espesor - junta
+        z0, z1 = b["z"] + espesor + junta, b["z"] + b["alto"] - espesor - junta
+        # los frentes de una misma franja se reparten el ancho de adentro en la proporción que tenían, con la junta
+        # entre ellos y en los dos extremos
+        filas = {}
+        for f in sorted(dentro, key=lambda f: f["x"]):
+            filas.setdefault(round(f["z"] + f["alto"] / 2), []).append(f)
+        for fila in filas.values():
+            util = x1 - x0 - junta * (len(fila) - 1)
+            total = sum(f["ancho"] for f in fila)
+            x = x0
+            for f in fila:
+                na = f["ancho"] * util / total
+                fz0, fz1 = max(f["z"], z0), min(f["z"] + f["alto"], z1)
+                _reubicar(piezas, f, x, fz0, max(na, 1), max(fz1 - fz0, 1))
+                x += na + junta
+        avisos.append(f"«{b['nombre']}» era un bloque macizo con {len(dentro)} frente(s) metidos en él: pasa a ser una caja "
+                      f"hueca de {espesor:g} cm y los frentes van dentro, con {junta:g} cm de junta.")
+    return avisos
+
+
+def frentes_centrados(piezas, junta=0.3):
+    """Un cajón o una puerta entre dos tableros (o dentro de su carcasa) queda con la misma junta arriba y abajo. El mueble
+    TV de FurniMesh salió con 0,9 cm de aire bajo los cajones y 0 sobre ellos: la sombra gruesa de abajo hace ver el
+    cajón descuadrado, corrido hacia arriba en un hueco que le queda grande (Iga, 27-11). Solo se toca un frente que está
+    solo en su espacio (no una pila de cajones) y que no queda a más de 4 cm de llenarlo (una ranura a propósito)."""
+    frentes = [f for f in piezas if f["tipo"] in ("cajon", "puerta") and f["y"] < 3 and not f.get("padre")
+               and f.get("forma") != "verdulero"]
+    avisos = []
+    for f in frentes:
+        fx0, fx1 = f["x"], f["x"] + f["ancho"]
+        enx = lambda q: min(fx1, q["x"] + q["ancho"]) - max(fx0, q["x"]) >= 0.5 * f["ancho"]
+        caras = []                    # (abajo de la cara, arriba de la cara) de cada tablero que lo encierra
+        for q in piezas:
+            if q is f or q.get("padre") or not enx(q) or q["y"] > 3:
+                continue
+            if q["tipo"] in ("repisa", "panel", "cubierta") and q["alto"] <= 6 and q["ancho"] >= 5:
+                caras.append((q["z"], q["z"] + q["alto"]))
+            elif q["tipo"] == "carcasa" and q["z"] <= f["z"] + 0.6 and q["z"] + q["alto"] >= f["z"] + f["alto"] - 0.6:
+                e = _n(q.get("espesor")) or 1.8
+                caras += [(q["z"], q["z"] + e), (q["z"] + q["alto"] - e, q["z"] + q["alto"])]
+        abajo = [arr for ab, arr in caras if arr <= f["z"] + 0.6]
+        arriba = [ab for ab, arr in caras if ab >= f["z"] + f["alto"] - 0.6]
+        if not abajo or not arriba:
+            continue
+        z0, z1 = max(abajo), min(arriba)
+        espacio = z1 - z0
+        # solo un frente metido en su hueco; uno sobrepuesto (tapa el canto del tablero) se deja como está
+        if espacio <= 2 * junta + 1 or not (0 <= espacio - f["alto"] <= 4) or f["z"] < z0 - 0.05 or f["z"] + f["alto"] > z1 + 0.05:
+            continue
+        otros = [g for g in frentes if g is not f and enx(g) and g["z"] < z1 - 0.1 and g["z"] + g["alto"] > z0 + 0.1]
+        if otros:
+            continue
+        nz, na = round(z0 + junta, 2), round(espacio - 2 * junta, 2)
+        if abs(nz - f["z"]) > 0.1 or abs(na - f["alto"]) > 0.1:
+            avisos.append(f"«{f['nombre']}» queda centrado en su espacio, con {junta:g} cm de junta arriba y abajo "
+                          f"(tenía {f['z'] - z0:.1f} abajo y {z1 - f['z'] - f['alto']:.1f} arriba).")
+            _reubicar(piezas, f, f["x"], nz, f["ancho"], na)
+    return avisos
+
+
+def aros(piezas):
+    """Un aro de pletina (pata forma "marco") abraza el mueble por fuera: arranca en el piso y su barra de arriba pasa
+    POR ENCIMA de lo que cruza, y por delante y por detrás de ello (al ras, sus caras quedaban en el mismo plano que la
+    cubierta y se veían negras, 27-11)."""
+    avisos = []
+    for a in [p for p in piezas if p["tipo"] == "pata" and p.get("forma") == "marco"]:
+        e = min(max(_n(a.get("espesor")) or 1.5, 0.6), 4.0)
+        cruza = [q for q in piezas if q is not a and q.get("forma") != "marco" and not q.get("padre")
+                 and q["x"] < a["x"] + a["ancho"] - 0.1 and q["x"] + q["ancho"] > a["x"] + 0.1]
+        if not cruza:
+            continue
+        arriba = max(q["z"] + q["alto"] for q in cruza)
+        y0, y1 = min(q["y"] for q in cruza), max(q["y"] + q["fondo"] for q in cruza)
+        z0 = 0.0 if a["z"] < 3 else a["z"]
+        z1 = max(a["z"] + a["alto"], arriba + e)
+        ny0, ny1 = min(a["y"], y0 - e), max(a["y"] + a["fondo"], y1 + e)
+        nuevo = (round(z0, 2), round(z1 - z0, 2), round(ny0, 2), round(ny1 - ny0, 2))
+        if nuevo != (a["z"], a["alto"], a["y"], a["fondo"]):
+            a["z"], a["alto"], a["y"], a["fondo"] = nuevo
+            avisos.append(f"«{a['nombre']}» abraza el mueble por fuera: pasa por encima de la cubierta y por delante y atrás.")
+    return avisos
+
+
+def huecos_en_frentes(piezas, m):
+    """En una franja medida de cajones o de puertas, los frentes cubren todo su ancho: si entre dos quedó un hueco que
+    nada tapa (el mueble TV de FurniMesh: la medición tomó las pletinas de bronce por divisiones y la IA dejó 4 cm sin
+    cajón), se reparten de nuevo entre el primero y el último, en la proporción que tenían. Lo que va por delante
+    (una pletina, y < 0) no cuenta como tapa."""
+    if not m or m.get("organizacion") != "niveles":
+        return []
+    avisos = []
+    for n in m.get("niveles") or []:
+        tipo = {"cajones": "cajon", "puertas": "puerta"}.get(n.get("contenido"))
+        if not tipo:
+            continue
+        aca = sorted([q for q in piezas if q["tipo"] == tipo and q["y"] < 3 and not q.get("padre")
+                      and n["z0"] - 1 < q["z"] + q["alto"] / 2 < n["z1"] + 1], key=lambda q: q["x"])
+        if len(aca) < 2:
+            continue
+        huecos = []
+        for a, b in zip(aca, aca[1:]):
+            x0, x1 = a["x"] + a["ancho"], b["x"]
+            if x1 - x0 <= 1.5:
+                continue
+            tapa = [q for q in piezas if q not in aca and 0 <= q["y"] < 3 and q["x"] < x1 - 0.5 and q["x"] + q["ancho"] > x0 + 0.5
+                    and min(q["z"] + q["alto"], n["z1"]) - max(q["z"], n["z0"]) >= (n["z1"] - n["z0"]) / 2]
+            if not tapa:
+                huecos.append(round(x1 - x0, 1))
+        if not huecos:
+            continue
+        x0, x1, junta = aca[0]["x"], aca[-1]["x"] + aca[-1]["ancho"], 0.3
+        total = sum(q["ancho"] for q in aca)
+        util = x1 - x0 - junta * (len(aca) - 1)
+        x = x0
+        for q in aca:
+            ancho = q["ancho"] * util / total
+            _reubicar(piezas, q, x, q["z"], ancho, q["alto"])
+            x += ancho + junta
+        avisos.append(f"Nivel {n['nivel']}: quedaban huecos sin {'cajón' if tipo == 'cajon' else 'puerta'} "
+                      f"({', '.join(f'{h:g}' for h in huecos)} cm); los {len(aca)} frentes se reparten el ancho completo.")
+    return avisos
+
+
+def sin_costados(piezas, m, A, H):
+    """Con soportes hacia adentro (dos marcos de bronce que cruzan el frente, el mueble TV de FurniMesh, 27-11) el cuerpo
+    no tiene costados hasta el piso: se quitan los verticales de alto casi completo en los extremos (costados, postes o
+    patas de esquina que la IA puso por costumbre). Un costado que solo encierra un nivel (el de los cajones) se queda."""
+    pt = (m or {}).get("patas") or {}
+    if pt.get("tipo") != "soportes":
+        return []
+    avisos = []
+    for p in list(piezas):
+        extremo = p["x"] <= 1.0 or p["x"] + p["ancho"] >= A - 1.0
+        vertical = p["ancho"] <= 6 and p["alto"] >= 0.6 * H and p["z"] < 3
+        if extremo and vertical and p["tipo"] in ("pata", "panel") and not p.get("padre"):
+            piezas.remove(p)
+            avisos.append(f"Se quitó «{p['nombre']}»: el mueble va sobre soportes hacia adentro, sin costados hasta el piso.")
+    return avisos
+
+
 def postes(piezas, m, A, H):
     pt = (m or {}).get("patas") or {}
     if not pt.get("postes"):
@@ -491,7 +687,13 @@ def ajustar(plan, m=None):
     if m:
         avisos += columnas(plan, m)
         avisos += postes(piezas, m, med["ancho"], med["alto"])
+        avisos += sin_costados(piezas, m, med["ancho"], med["alto"])
+        avisos += huecos_en_frentes(piezas, m)
     avisos += superpuestas(piezas)
     avisos += insertos(piezas)
+    avisos += tableros_en_perfil(plan)
+    avisos += cuerpo_hueco(piezas)
+    avisos += frentes_centrados(piezas)
     avisos += manillas(piezas)
+    avisos += aros(piezas)
     return avisos

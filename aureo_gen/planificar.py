@@ -22,7 +22,7 @@ EJEMPLOS = Path(__file__).resolve().parent / "ejemplos"
 
 TIPOS = ["carcasa", "panel", "cubierta", "puerta", "cajon", "repisa", "rejilla", "pata", "cilindro", "tirador", "vidrio",
          "cubeta", "llave", "cojin", "organica", "codigo"]
-FORMAS = ["", "refrigerador", "verdulero", "barra", "barra_puntas", "pomo", "perfil", "cilindro", "conica", "cuadrada", "vidrio", "cuello_cisne", "cojin", "caja"]
+FORMAS = ["", "refrigerador", "verdulero", "barra", "barra_puntas", "pomo", "perfil", "cilindro", "conica", "cuadrada", "vidrio", "cuello_cisne", "cojin", "caja", "marco"]
 TIPOS_MAT = ["madera", "melamina", "laca", "metal", "cromo", "vidrio", "piedra", "plastico", "tela", "cuero", "espejo"]
 TEXTURAS = ["ninguna", "madera", "granito", "marmol", "ratan"]
 # las tramas de tela de la biblioteca (decisión 042); "" en lo que no es tela
@@ -108,6 +108,9 @@ CÓMO SE ARMA UN MUEBLE DE PANELES (closet, cómoda, mueble de cocina, velador, 
 - Tiradores: tipo "tirador" (forma barra, pomo o perfil) con "padre" = id de la puerta o cajón que mueven, apoyados en su
   cara del frente (y de -3 a 0). La caja del tirador es la barra completa (una barra vertical: ancho ~1,5, alto 10-30).
 - Zócalo, cubierta (tipo "cubierta"), divisiones y travesaños: "panel". Patas: "pata" (forma cilindro, conica o cuadrada).
+  Un aro de pletina que abraza el mueble (sube por delante, pasa sobre la cubierta, baja por atrás y cierra por el piso)
+  es UNA "pata" con forma "marco": su caja es el aro por fuera (ancho = lo que se ve de frente, 3 a 8 cm; y desde -1,5
+  hasta el fondo + 1,5; z de 0 a lo más alto que llega) y "espesor" el grueso de la pletina (1 a 2 cm).
 - REFRIGERADOR: la carcasa con forma "refrigerador" (chapa de acero, forro blanco, rieles bajo cada repisa y patas;
   "espesor" = pared, unos 3,5 cm), sus puertas con forma "refrigerador" (unos 5 cm de grueso en y = 0 a 5: frente de acero,
   forro, burlete y "cantidad" = balcones en la contrapuerta; los balcones NUNCA van como piezas aparte), las repisas como "rejilla" (malla metálica) que se sacan, el
@@ -195,6 +198,21 @@ def _llamar_plan(contenido, modelo):
     return datos, resp.get("usage", {})
 
 
+# Lo que el generador de imágenes cambiaba en los muebles (27-11, el mueble TV de FurniMesh: los aros de bronce que
+# abrazan el mueble salían como pletinas sueltas). Va en la vista limpia y en las de apoyo.
+FIDELIDAD_MUEBLE = ("Furniture: metal frames and supports keep their exact path around the piece and their width.")
+
+
+def _correccion(carpeta: Path):
+    """La corrección que escribió la persona para la imagen limpia; también guía las vistas que salen de la foto."""
+    f = carpeta / "correccion.txt"
+    return f.read_text(encoding="utf-8").strip() if f.exists() else ""
+
+
+def _extra_imagen(carpeta: Path, extra=""):
+    return " ".join(x for x in (FIDELIDAD_MUEBLE, extra or _correccion(carpeta)) if x)
+
+
 def limpiar_foto(foto: Path, carpeta: Path, medidas, tiene_grifo=False, alto_extra=0, log=print, extra=""):
     """Paso 0 y 1 de Aureo: qué producto es, su categoría, y la vista frontal limpia con la proporción real."""
     carpeta.mkdir(parents=True, exist_ok=True)
@@ -207,9 +225,12 @@ def limpiar_foto(foto: Path, carpeta: Path, medidas, tiene_grifo=False, alto_ext
     sin_alto = tiene_grifo and not alto_extra
     texto_med = prompts.texto_medidas("frontal", alto, ancho, largo, tiene_grifo=sin_alto)
     destino = carpeta / "frontal.png"
+    if extra:
+        (carpeta / "correccion.txt").write_text(extra, encoding="utf-8")
     log("La IA está dejando solo el mueble, de frente y con su proporción real…")
     # extra: la corrección que escribió la persona (va al final del prompt, con el recordatorio del herraje de Aureo)
-    ruta, meta = image_prep.generar_vista(entrada, destino, "frontal", "blanco", extra, None, None, frase, texto_med)
+    ruta, meta = image_prep.generar_vista(entrada, destino, "frontal", "blanco", _extra_imagen(carpeta, extra), None, None,
+                                          frase, texto_med)
     if not sin_alto:
         rel = proporcion.objetivo("frontal", alto + (alto_extra or 0), ancho, largo)
         if rel:
@@ -242,7 +263,9 @@ def rehacer_imagen(foto, carpeta, medidas, extra, tiene_grifo=False, alto_extra=
     """Otra vuelta de la imagen limpia con la corrección de la persona («falta el módulo central de la TV»). La vista
     desde arriba se borra para que salga de nuevo con la imagen corregida. Con reevaluar, la ficha se vuelve a llenar."""
     carpeta = Path(carpeta)
-    (carpeta / "superior.png").unlink(missing_ok=True)
+    for _, archivo, _ in (("cenital", "superior.png", ""),) + VISTAS_APOYO:
+        (carpeta / archivo).unlink(missing_ok=True)
+        (carpeta / (archivo + ".rechazada")).unlink(missing_ok=True)
     log("La IA está rehaciendo la imagen limpia con tu corrección…")
     info = limpiar_foto(Path(foto), carpeta, medidas, tiene_grifo, alto_extra, log, extra)
     ficha = None
@@ -262,7 +285,7 @@ def vista_superior(carpeta: Path, medidas, log=print):
         return None, 0.0
     log("La IA está sacando la vista desde arriba (la planta de la cubierta)…")
     texto_med = prompts.texto_medidas("cenital", medidas["alto"], medidas["ancho"], medidas["fondo"])
-    ruta, meta = image_prep.generar_vista(entrada, destino, "cenital", "blanco", "", None, None, "", texto_med)
+    ruta, meta = image_prep.generar_vista(entrada, destino, "cenital", "blanco", _extra_imagen(carpeta), None, None, "", texto_med)
     rel = proporcion.objetivo("cenital", medidas["alto"], medidas["ancho"], medidas["fondo"])
     if rel:
         crudo = ruta.with_name("superior_crudo.png")
@@ -271,6 +294,56 @@ def vista_superior(carpeta: Path, medidas, log=print):
         if not ajuste or not ajuste.get("aplicado"):
             crudo.replace(ruta)
     return ruta, float(meta.get("costo_usd") or config.costo_imagen())
+
+
+# Vistas de apoyo para la IA que planifica (Iga, 27-11): con solo el frente no ve el fondo de las piezas, los costados, si
+# la cubierta sobresale ni dónde van las patas. Salen de la foto original, como la vista desde arriba.
+# (vista para el generador, archivo, cómo se nombra en el plan)
+VISTAS_APOYO = (("lateral", "lateral.png", "de lado (mide aquí el fondo de las piezas, el vuelo de la cubierta y "
+                 "dónde van las patas)"),
+                ("tres-cuartos", "tres_cuartos.png", "en 3/4 (frente, un costado y la cubierta a la vez: cómo se unen)"))
+
+
+def vistas_apoyo(carpeta: Path, medidas, log=print):
+    """La vista de lado y la de 3/4. Las que ya están se reutilizan; una que falla no detiene el plan (sigue con lo que
+    haya). AUREO_VISTAS_APOYO=0 las apaga. -> ([(archivo, descripción)], costo)."""
+    if config.var("AUREO_VISTAS_APOYO", "1") == "0":
+        return [], 0.0
+    entrada = carpeta / "entrada.png"
+    if not entrada.exists():
+        return [], 0.0
+    hechas, costo = [], 0.0
+    for vista, archivo, que in VISTAS_APOYO:
+        destino = carpeta / archivo
+        if (carpeta / (archivo + ".rechazada")).exists():
+            continue
+        if not destino.exists():
+            log(f"La IA está sacando la vista {que.split(' (')[0]}…")
+            try:
+                texto_med = prompts.texto_medidas(vista, medidas["alto"], medidas["ancho"], medidas["fondo"])
+                ruta, meta = image_prep.generar_vista(entrada, destino, vista, "blanco", _extra_imagen(carpeta), None, None, "",
+                                                      texto_med)
+                costo += float(meta.get("costo_usd") or config.costo_imagen())
+                rel = proporcion.objetivo(vista, medidas["alto"], medidas["ancho"], medidas["fondo"])
+                if rel:                     # solo en las ortográficas (la de lado); la de 3/4 queda como salió
+                    crudo = ruta.with_name(archivo.replace(".png", "_crudo.png"))
+                    ruta.replace(crudo)
+                    ajuste = proporcion.corregir(crudo, rel, ruta)
+                    if not ajuste or not ajuste.get("aplicado"):
+                        crudo.replace(ruta)
+                    f = (ajuste or {}).get("factor_necesario") or 1.0
+                    if max(f, 1 / f) > 2.0:
+                        # pedimos el costado y dibujó otra vez el frente (el mueble TV de 200 × 47 salió así, 27-11):
+                        # una vista falsa confunde más de lo que ayuda
+                        raise ValueError("la IA dibujó otra vista (la silueta no tiene la proporción de un costado)")
+            except Exception as e:          # noqa: BLE001 — una vista de apoyo no vale un plan fallido
+                destino.unlink(missing_ok=True)
+                if "otra vista" in str(e):      # pagada y mal dibujada: no se vuelve a pedir en cada vuelta
+                    (carpeta / (archivo + ".rechazada")).write_text(str(e), encoding="utf-8")
+                log(f"Aviso: no salió la vista {que.split(' (')[0]} ({str(e)[:120]}); el plan sigue sin ella.")
+                continue
+        hechas.append((destino, que))
+    return hechas, costo
 
 
 def _compacto(plan, maximo=9000):
@@ -315,18 +388,38 @@ def planificar(medidas, modo="hibrido", animaciones=True, detalle="medio", promp
     if foto and tipo in ("mueble_cocina", "escritorio"):
         superior, c = vista_superior(carpeta, medidas, log)
         costo += c
+    apoyo = []
+    if foto:
+        apoyo, c = vistas_apoyo(carpeta, medidas, log)
+        costo += c
     perfil = categorias.perfil(categoria or "otro")
     if foto:
         imagenes = ("- Imagen 1: la foto original del cliente (materiales, colores y detalles).\n"
                     "- Imagen 2: la vista frontal limpia, con la proporción real del mueble (mide aquí lo de frente).")
+        n = 3
         if superior:
-            imagenes += "\n- Imagen 3: la vista desde arriba (mide aquí cubetas, llave y lo que va sobre la cubierta)."
+            imagenes += f"\n- Imagen {n}: la vista desde arriba (mide aquí cubetas, llave y lo que va sobre la cubierta)."
+            n += 1
+        for _, que in apoyo:
+            imagenes += f"\n- Imagen {n}: la vista {que}."
+            n += 1
+        if apoyo:
+            imagenes += ("\n  Las vistas de apoyo las dibujó una IA desde la foto: sirven para el fondo y los costados; "
+                         "si contradicen la foto o la vista frontal en lo que se ve de frente, manda el frente.")
     else:
         imagenes = "- No hay foto: diseña el mueble según las indicaciones y la ficha, con proporciones creíbles."
-    medicion = None
+    medicion, perfil_px = None, None
+    if foto and (carpeta / "frontal.png").exists() and not (tiene_grifo and not alto_extra):
+        try:
+            perfil_px = color_foto.perfil_vertical(carpeta / "frontal.png", medidas["alto"] + (alto_extra or 0))
+        except Exception as e:      # noqa: BLE001 — sin perfil se planifica como antes
+            log(f"Aviso: no se pudo medir el perfil de la imagen ({str(e)[:120]}).")
     if foto and tipo in TIPOS_MEDIDOS and (carpeta / "frontal.png").exists():
-        pista = "\n".join(x for x in (fichas.como_texto(ficha) if ficha else "", f"Indicaciones: {prompt}" if prompt else "") if x)
-        medicion = medir_frente(carpeta / "frontal.png", medidas, log, pista[:2500])
+        pista = "\n".join(x for x in (color_foto.texto_perfil(perfil_px), fichas.como_texto(ficha) if ficha else "",
+                                      f"Indicaciones: {prompt}" if prompt else "") if x)
+        tres = next((r for r, q in apoyo if r.name == "tres_cuartos.png"), None)
+        medicion = medir_frente(carpeta / "frontal.png", medidas, log, pista[:3500], tres)
+        avisos_perfil = encajar_en_perfil(medicion, perfil_px)
     planes, recetas = ejemplos_para(tipo, de_biblioteca)
     texto_ej = ("EJEMPLOS RESUELTOS de este tipo de mueble (planes que quedaron bien; imita su estructura, su nivel de "
                 "detalle y sus convenciones, NO sus medidas ni sus colores):\n" + "\n".join(_compacto(p) for p in planes)) if planes else ""
@@ -340,7 +433,8 @@ def planificar(medidas, modo="hibrido", animaciones=True, detalle="medio", promp
         nota=perfil.get("nota") or "—", modo_texto=MODOS.get(modo, MODOS["hibrido"]),
         animaciones="sí, puertas, cajones y repisas que se sacan" if animaciones else "no",
         detalle=detalle, prompt=prompt or "(ninguna)", imagenes=imagenes, lista=", ".join(categorias.lista()),
-        ficha=(fichas.como_texto(ficha) or "(sin ficha)") + ("\n\n" + texto_medicion(medicion) if medicion else ""),
+        ficha=(fichas.como_texto(ficha) or "(sin ficha)") + ("\n\n" + texto_medicion(medicion) if medicion else "")
+              + ("\n\n" + color_foto.texto_perfil(perfil_px) if perfil_px else ""),
         ejemplos=texto_ej, recetas=texto_rec,
         tejidos="; ".join(f'"{i}" ({t.get("parecido") or t["nombre"]})' for i, t in telas.catalogo().items()) or "(ninguno)")
     contenido.append({"type": "input_text", "text": texto})
@@ -349,6 +443,8 @@ def planificar(medidas, modo="hibrido", animaciones=True, detalle="medio", promp
         contenido.append({"type": "input_image", "image_url": analizar._data_uri(info["frontal"])})
         if superior:
             contenido.append({"type": "input_image", "image_url": analizar._data_uri(superior)})
+        for ruta, _ in apoyo:
+            contenido.append({"type": "input_image", "image_url": analizar._data_uri(ruta)})
     log("La IA está planificando las piezas del mueble…")
     modelo = config.var("AUREO_MODELO_PLAN", "gpt-5.4")
     try:
@@ -362,6 +458,9 @@ def planificar(medidas, modo="hibrido", animaciones=True, detalle="medio", promp
     plan["modo"], plan["animaciones"], plan["detalle"] = modo, bool(animaciones), detalle
     plan["ficha"] = ficha or None
     plan["medicion"] = medicion
+    plan["perfil"] = perfil_px
+    if medicion and perfil_px:
+        plan.setdefault("supuestos", []).extend(avisos_perfil)
     plan.setdefault("supuestos", []).extend(frentes.patas_medidas(plan, medicion))
     plan.setdefault("supuestos", []).extend(aplicar_medicion(plan, medicion))
     plan.setdefault("supuestos", []).extend(resolver_choques(plan, medicion))
@@ -568,9 +667,11 @@ _COLUMNA = {"type": "object", "additionalProperties": False, "required": ["ancho
 ESQUEMA_FRENTE = {
     "type": "object", "additionalProperties": False, "required": ["patas", "organizacion", "niveles", "columnas", "lateral"],
     "properties": {
-        "patas": {"type": "object", "additionalProperties": False, "required": ["tipo", "alto", "postes"],
-                  "properties": {"tipo": {"type": "string", "enum": ["patas", "zocalo", "ninguno"]}, "alto": {"type": "number"},
-                                 "postes": {"type": "boolean"}}},
+        "patas": {"type": "object", "additionalProperties": False, "required": ["tipo", "alto", "postes", "soportes", "ancho_soporte"],
+                  "properties": {"tipo": {"type": "string", "enum": ["patas", "zocalo", "soportes", "ninguno"]},
+                                 "alto": {"type": "number"}, "postes": {"type": "boolean"},
+                                 "soportes": {"type": "array", "items": {"type": "number"}},
+                                 "ancho_soporte": {"type": "number"}}},
         "organizacion": {"type": "string", "enum": ["niveles", "columnas"]},
         "niveles": {"type": "array", "items": _NIVEL},
         "columnas": {"type": "array", "items": _COLUMNA},
@@ -579,12 +680,19 @@ ESQUEMA_FRENTE = {
 }
 INSTRUCCION_FRENTE = """Esta es la vista frontal limpia de un mueble ({ancho} cm de ancho x {alto} cm de alto), con su proporción real.
 Mide su FRENTE. Primero lo de ABAJO del cuerpo, en "patas":
-- "tipo": patas (patas a la vista: entre ellas se ve el fondo), zocalo (una franja cerrada abajo) o ninguno (el cuerpo
-  llega al piso).
+- "tipo": patas (patas a la vista: entre ellas se ve el fondo), zocalo (una franja cerrada abajo), soportes (lo sostienen
+  marcos, patines o pies que NO están en las esquinas, sino hacia adentro: por ejemplo dos marcos metálicos que cruzan
+  el frente cerca de cada extremo; los tableros quedan en el aire con los cantos a la vista y SIN costados hasta el
+  piso) o ninguno (el cuerpo llega al piso).
 - "alto": desde el piso hasta la parte de ABAJO del cuerpo, como fracción del alto TOTAL (0 si es ninguno). Míde con
   cuidado en la imagen: unas patas largas y delgadas suelen ser un cuarto o un tercio del alto.
 - "postes": true si las patas siguen hacia arriba como postes en las esquinas del cuerpo, al ras del frente, hasta la
-  cubierta (un mueble de marco: los costados del frente son esos postes); false si el cuerpo se apoya sobre las patas.
+  cubierta (un mueble de marco: los costados del frente son esos postes); false si el cuerpo se apoya sobre las patas,
+  y siempre false con soportes.
+- "soportes": con soportes, el centro de cada uno como fracción del ancho desde el borde izquierdo (0) al derecho (1),
+  por ejemplo [0.24, 0.76]; [] en los demás casos. Con soportes, "alto" es desde el piso hasta el tablero más bajo.
+- "ancho_soporte": con soportes, el ancho de cada uno visto de frente, como fracción del ancho total (una pletina de
+  5 cm en un mueble de 200 cm es 0.025); 0 en los demás casos.
 Después, cómo se ORGANIZA el cuerpo ("organizacion"):
 - "niveles": el cuerpo se divide en franjas horizontales de lado a lado (cajones arriba y puertas abajo; repisas que
   cruzan todo el ancho).
@@ -610,11 +718,87 @@ Con "columnas", en "columnas" van de IZQUIERDA a DERECHA y "niveles" va vacío. 
   son tres pisos (abierto, cajones 1, cajones 1). Las puertas lisas sin manilla (push) también son puertas: un panel de
   madera de alto completo al lado de un nicho abierto suele ser una puerta.
 "lateral": el grosor de los costados como fracción del ancho total.
+Si viene una segunda imagen (el mueble en 3/4, dibujado por una IA desde la foto), úsala solo para ver los costados y
+qué sostiene el cuerpo (si hay costados hasta el piso, postes o soportes hacia adentro); las medidas salen de la frontal.
 Revisa al final: las patas y el cuerpo suman el alto total; y lo que se ve (cuántos nichos, puertas y repisas) es lo que
 anotaste."""
 
 
-def medir_frente(frontal: Path, medidas, log=print, pista=""):
+def _cubierto(niveles, z0, z1, solido=True):
+    """Qué parte de la franja z0..z1 cubren los niveles sólidos (o los abiertos)."""
+    if z1 - z0 <= 0:
+        return 1.0
+    tot = 0.0
+    for n in niveles:
+        if (n["contenido"] not in ("abierto", "patas", "zocalo")) == solido:
+            tot += max(0.0, min(z1, n["z1"]) - max(z0, n["z0"]))
+    return tot / (z1 - z0)
+
+
+def encajar_en_perfil(m, perfil, tolerancia=3.0):
+    """El perfil medido por píxeles manda sobre las alturas que la IA midió a ojo (el mueble TV de FurniMesh: la IA puso
+    los cajones entre 37,7 y 50 cm y en la imagen van de 24,9 a 47,9). Si los niveles calzan con las franjas, solo se
+    corren sus bordes al borde más cercano (hasta 3 cm). Si no calzan, se rearman desde las franjas: la franja llena de
+    más arriba lleva lo que la IA vio arriba (cajones o puertas, cuántos y sus divisiones), las demás llenas son tableros
+    fijos, las abiertas son abiertas, la abierta de abajo son las patas y la angosta de arriba (aros, soportes que
+    asoman) no es parte del cuerpo. De la IA queda el contenido; de los píxeles, las alturas. -> avisos."""
+    if not m or not perfil or m.get("organizacion") == "columnas" or not m.get("niveles"):
+        return []
+    avisos = []
+    llenas = [p for p in perfil if p["tipo"] == "lleno"]
+    if not llenas:
+        return []
+    zb = min(p["z0"] for p in llenas) if perfil[-1]["tipo"] != "lleno" else 0.0
+    techo = max(p["z1"] for p in llenas)
+    cuerpo = [n for n in m["niveles"] if n["contenido"] not in ("patas", "zocalo") and n["z1"] - n["z0"] > 0.3]
+    interiores = [p for p in perfil if p["z0"] >= zb - 0.05 and p["z1"] <= techo + 0.05]
+    calza = (all(_cubierto(cuerpo, p["z0"], p["z1"]) >= 0.7 for p in interiores if p["tipo"] == "lleno")
+             and all(_cubierto(cuerpo, p["z0"], p["z1"]) <= 0.3 for p in interiores if p["tipo"] == "abierto"))
+    if calza:
+        bordes = sorted({p["z0"] for p in perfil} | {p["z1"] for p in perfil})
+        movidos = 0
+        for n in m["niveles"]:
+            for k in ("z0", "z1"):
+                b = min(bordes, key=lambda x: abs(x - n[k]))
+                if 0.05 < abs(b - n[k]) <= tolerancia:
+                    n[k] = b
+                    movidos += 1
+        if movidos:
+            avisos.append(f"{movidos} borde(s) de nivel se corrieron al perfil medido por píxeles.")
+    else:
+        arriba = next((n for n in cuerpo if n["contenido"] in ("cajones", "puertas")), cuerpo[0] if cuerpo else None)
+        abierto_ia = next((n for n in cuerpo if n["contenido"] == "abierto" and n.get("divisiones_x")), None)
+        nuevos, primera = [], True
+        for p in interiores:                                   # de arriba hacia abajo
+            if p["tipo"] == "lleno" and primera and arriba:
+                nuevos.append({"contenido": arriba["contenido"], "cantidad": arriba.get("cantidad", 0),
+                               "divisiones_x": list(arriba.get("divisiones_x") or []), "nichos": arriba.get("nichos", 0)})
+                primera = False
+            elif p["tipo"] == "lleno":
+                nuevos.append({"contenido": "fijo", "cantidad": 0, "divisiones_x": [], "nichos": 0})
+            else:
+                d = list((abierto_ia or {}).get("divisiones_x") or [])
+                nuevos.append({"contenido": "abierto", "cantidad": 0, "divisiones_x": d, "nichos": len(d) + 1})
+            nuevos[-1].update({"z0": p["z0"], "z1": p["z1"]})
+        if zb > 0:
+            nuevos.append({"contenido": "patas", "cantidad": 0, "divisiones_x": [], "nichos": 0, "z0": 0.0, "z1": zb})
+        for i, n in enumerate(nuevos):
+            n["nivel"] = i + 1
+        antes = ", ".join(f"{n['contenido']} {n['z0']:g}-{n['z1']:g}" for n in m["niveles"])
+        m["niveles"] = nuevos
+        avisos.append(f"Las alturas que la IA midió a ojo no calzaban con la imagen ({antes}): los niveles se rearmaron "
+                      f"desde el perfil medido por píxeles.")
+    pt = m.get("patas") or {}
+    if pt.get("tipo") in ("patas", "soportes") and zb and abs(zb - (pt.get("alto_cm") or 0)) > 0.5:
+        avisos.append(f"Patas: {zb:g} cm hasta lo más bajo del cuerpo (medido por píxeles; la IA había medido "
+                      f"{pt.get('alto_cm') or 0:g}).")
+        pt["alto_cm"] = zb
+    if techo < max(p["z1"] for p in perfil) - 0.5:
+        m["sobresale_cm"] = round(max(p["z1"] for p in perfil) - techo, 1)
+    return avisos
+
+
+def medir_frente(frontal: Path, medidas, log=print, pista="", apoyo=None):
     """Los niveles del frente medidos en la imagen limpia, ya convertidos a cm con z desde el piso. None si falla.
     pista: lo que ya se sabe del mueble (la ficha confirmada, lo que escribió la persona), para entender lo que se ve."""
     log("La IA está midiendo el frente nivel por nivel (alturas y divisiones)…")
@@ -624,7 +808,8 @@ def medir_frente(frontal: Path, medidas, log=print, pista=""):
                   {"type": "input_text", "text": INSTRUCCION_FRENTE.format(ancho=medidas["ancho"], alto=medidas["alto"])
                    + (f"\n\nLo que ya se sabe de este mueble (úsalo para entender lo que ves; las medidas salen de la "
                       f"imagen):\n{pista}" if pista else "")},
-                  {"type": "input_image", "image_url": analizar._data_uri(frontal)}]}],
+                  {"type": "input_image", "image_url": analizar._data_uri(frontal)}]
+                  + ([{"type": "input_image", "image_url": analizar._data_uri(apoyo)}] if apoyo else [])}],
               "text": {"format": {"type": "json_schema", "name": "frente", "schema": ESQUEMA_FRENTE, "strict": True}}}
     try:
         resp = net.post_json(f"{config.OPENAI_BASE}/responses", cuerpo, {"Authorization": f"Bearer {clave}"}, timeout=300)
@@ -640,7 +825,10 @@ def convertir_frente(d, medidas):
     A, H = medidas["ancho"], medidas["alto"]
     crudos = [n for n in d.get("niveles") or [] if _num(n.get("alto")) > 0]
     pt = d.get("patas") or {}
-    tipo_p = pt.get("tipo") if pt.get("tipo") in ("patas", "zocalo") else "ninguno"
+    tipo_p = pt.get("tipo") if pt.get("tipo") in ("patas", "zocalo", "soportes") else "ninguno"
+    soportes = sorted(round(A * min(max(_num(x), 0.0), 1.0), 1) for x in pt.get("soportes") or [] if 0 < _num(x) < 1)[:6]
+    if tipo_p == "soportes" and not soportes:
+        tipo_p = "patas"
     frac_p = min(max(_num(pt.get("alto")), 0.0), 0.6) if tipo_p != "ninguno" else 0.0
     zocalos = [n for n in crudos if n.get("contenido") in ("zocalo", "patas")]
     cuerpo = [n for n in crudos if n not in zocalos]
@@ -648,9 +836,11 @@ def convertir_frente(d, medidas):
         tipo_p = "zocalo"
         frac_p = sum(_num(n["alto"]) for n in zocalos) / max(1e-6, sum(_num(n["alto"]) for n in crudos))
     zb = round(H * frac_p, 1) if frac_p * H >= 1 else 0.0
-    if not zb:
+    if not zb and tipo_p != "soportes":
         tipo_p = "ninguno"
-    patas = {"tipo": tipo_p, "alto_cm": zb, "postes": bool(pt.get("postes")) and tipo_p == "patas"}
+    patas = {"tipo": tipo_p, "alto_cm": zb, "postes": bool(pt.get("postes")) and tipo_p == "patas",
+             "soportes_x": soportes if tipo_p == "soportes" else [],
+             "soportes_ancho": round(min(max(_num(pt.get("ancho_soporte")), 0.0), 0.1) * A, 1) if tipo_p == "soportes" else 0.0}
     lateral = round(_num(d.get("lateral")) * A, 1)
     cols = [c for c in d.get("columnas") or [] if _num(c.get("ancho")) > 0]
     if d.get("organizacion") == "columnas" and len(cols) >= 2:
@@ -704,11 +894,25 @@ def texto_medicion(m):
         lineas.append(f"- Patas a la vista de {zb:g} cm: las patas van de z 0 a {zb:g} y el cuerpo parte en z = {zb:g} (sin zócalo).")
     elif pt.get("tipo") == "zocalo":
         lineas.append(f"- Zócalo cerrado de {zb:g} cm: el cuerpo parte en z = {zb:g}.")
+    elif pt.get("tipo") == "soportes":
+        lineas.append(f"- Lo sostienen {len(pt['soportes_x'])} soportes que NO están en las esquinas, centrados en x = "
+                      f"{', '.join(f'{x:g}' for x in pt['soportes_x'])} cm" + (f", de {pt['soportes_ancho']:g} cm de ancho vistos de "
+                      "frente" if pt.get("soportes_ancho") else "") + f": modela cada soporte donde se ve, del material que se ve. "
+                      "Si es un aro de pletina que abraza el mueble (sube por delante, pasa sobre la cubierta, baja por atrás y "
+                      "cierra por el piso), es UNA pata con forma \"marco\" por soporte, no varias piezas. Si solo baja por "
+                      f"delante y cierra bajo el tablero más bajo (a {zb:g} cm del piso), son paneles de pletina. Si en la foto el soporte pasa por DELANTE del cuerpo (una pletina que "
+                      "abraza los cajones), ese tramo va por delante de los frentes: y = -1,5 y fondo 1,5, sin cajones "
+                      "detrás de él. NO pongas costados, postes ni patas en los extremos: los "
+                      "tableros quedan en el aire, con los cantos a la vista.")
     else:
         lineas.append("- Sin patas ni zócalo: el cuerpo llega al piso.")
     if pt.get("postes"):
         lineas.append("- Es un mueble de MARCO: las patas son postes cuadrados en las cuatro esquinas, al ras del frente, desde el "
                       "piso hasta la cubierta; puertas y cajones van ENTRE los postes.")
+    if m.get("sobresale_cm"):
+        tope = max(n["z1"] for n in m["niveles"]) if m.get("niveles") else 0
+        lineas.append(f"- El cuerpo termina en z = {tope:g} (ahí va su cubierta); los {m['sobresale_cm']:g} cm de más arriba son "
+                      "solo lo que pasa por encima (aros o soportes), no un tablero.")
     if m.get("organizacion") == "columnas":
         lineas.append(f"- El cuerpo (z {zb:g} hasta la cubierta) va por COLUMNAS de alto completo, de izquierda a derecha:")
         for c in m["columnas"]:
@@ -767,7 +971,10 @@ def aplicar_medicion(plan, m):
     for n in m["niveles"]:
         if n["contenido"] != "abierto":
             continue
+        # una división es del nivel: lo que cruza varios niveles (los montantes de bronce del mueble TV de FurniMesh,
+        # 27-11) es estructura y se queda
         verticales = [x for x in piezas if x["tipo"] == "panel" and x["ancho"] <= 3 and x["alto"] > 8
+                      and x["alto"] <= n["z1"] - n["z0"] + 4
                       and n["z0"] - 2 < x["z"] + x["alto"] / 2 < n["z1"] + 2 and x_in0 + 1 < x["x"] < x_in1 - 1]
         if len(verticales) == len(n["divisiones_x"]) and all(abs(v["x"] + v["ancho"] / 2 - d) < 3 for v, d in
                                                               zip(sorted(verticales, key=lambda q: q["x"]), n["divisiones_x"])):
