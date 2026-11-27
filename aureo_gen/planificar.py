@@ -211,6 +211,53 @@ def _correccion(carpeta: Path):
     return f.read_text(encoding="utf-8").strip() if f.exists() else ""
 
 
+# Las vistas que salen de la foto (desde arriba, de lado, en 3/4) se pedían sin decir qué producto es, y con la regla
+# general de quitar los objetos de la escena: en 3 de 4 vueltas del mueble lavaplatos, la vista desde arriba salió sin
+# la cubeta ni la llave (Iga, 27-11). Ahora llevan el producto (el mismo que la vista limpia) y esto:
+MONTADO = ("Everything built into or mounted on the piece is part of the product and must stay exactly as in the "
+           "reference: sink basins and drainers, the faucet or tap, cooktops, handles, hinges and trims. Remove only loose "
+           "objects that merely rest on it (bottles, pots, dishes, plants, decor).")
+
+
+def _sobre_la_cubierta(ficha, entrada=None):
+    """Lo que la ficha dice que va montado sobre la cubierta (cubetas, escurridor, llave), en el idioma del generador de
+    imágenes. "" si no hay nada. Con esto la vista desde arriba no borra el lavaplatos (Iga, 27-11)."""
+    r = {x["id"]: str(x.get("valor") or "").strip().lower() for x in (ficha or {}).get("respuestas", [])}
+    try:
+        cubetas = int(float(r.get("cubetas") or 0))
+    except ValueError:
+        cubetas = 0
+    llave = r.get("llave", "").startswith("s") or bool((entrada or {}).get("tiene_grifo"))
+    escurridor = r.get("escurridor", "").startswith("s")
+    partes = []
+    if cubetas:
+        partes.append(f"{cubetas} stainless steel sink basin{'s' if cubetas > 1 else ''} set into the countertop")
+    if escurridor:
+        partes.append("a ribbed drainer next to the basin")
+    if llave:
+        partes.append("the faucet (tap) mounted behind the basin" if cubetas else "the faucet (tap)")
+    if not partes:
+        return ""
+    return ("On top of the countertop there must be, exactly as in the reference photo: " + ", ".join(partes)
+            + ". Do not remove or cover them.")
+
+
+def _objeto(carpeta: Path):
+    """Qué producto es, como lo dijo la visión al limpiar la foto (la frase de la vista limpia). Se guarda en objeto.txt;
+    en un trabajo de antes, sale del análisis guardado (sin volver a pagarlo)."""
+    f = carpeta / "objeto.txt"
+    if f.exists():
+        return f.read_text(encoding="utf-8").strip()
+    if (carpeta / "analisis_mueble.json").exists() and (carpeta / "entrada.png").exists():
+        try:
+            frase = analizar.frase(analizar.elegir(vision.analizar_mueble(carpeta / "entrada.png", carpeta), auto=True))
+            f.write_text(frase, encoding="utf-8")
+            return frase
+        except Exception:      # noqa: BLE001 — sin la frase, la vista sale igual (con la regla de lo montado)
+            return ""
+    return ""
+
+
 def _extra_imagen(carpeta: Path, extra=""):
     return " ".join(x for x in (FIDELIDAD_MUEBLE, extra or _correccion(carpeta)) if x)
 
@@ -223,6 +270,7 @@ def limpiar_foto(foto: Path, carpeta: Path, medidas, tiene_grifo=False, alto_ext
     objeto = analizar.elegir(analisis, auto=True)
     categoria, _, confianza = vision.resolver_categoria(analisis)
     frase = analizar.frase(objeto)
+    (carpeta / "objeto.txt").write_text(frase, encoding="utf-8")
     alto, ancho, largo = medidas["alto"], medidas["ancho"], medidas["fondo"]
     sin_alto = tiene_grifo and not alto_extra
     texto_med = prompts.texto_medidas("frontal", alto, ancho, largo, tiene_grifo=sin_alto)
@@ -277,7 +325,7 @@ def rehacer_imagen(foto, carpeta, medidas, extra, tiene_grifo=False, alto_extra=
     return ficha, info["costo_usd"]
 
 
-def vista_superior(carpeta: Path, medidas, log=print):
+def vista_superior(carpeta: Path, medidas, log=print, encima=""):
     """La planta (lo que se hizo a mano con el lavaplatos): de aquí salen cubetas, llave y lo que va sobre la cubierta."""
     destino = carpeta / "superior.png"
     if destino.exists():
@@ -287,7 +335,8 @@ def vista_superior(carpeta: Path, medidas, log=print):
         return None, 0.0
     log("La IA está sacando la vista desde arriba (la planta de la cubierta)…")
     texto_med = prompts.texto_medidas("cenital", medidas["alto"], medidas["ancho"], medidas["fondo"])
-    ruta, meta = image_prep.generar_vista(entrada, destino, "cenital", "blanco", _extra_imagen(carpeta), None, None, "", texto_med)
+    ruta, meta = image_prep.generar_vista(entrada, destino, "cenital", "blanco",
+                                          " ".join(x for x in (_extra_imagen(carpeta), MONTADO, encima) if x), None, None, "", texto_med)
     rel = proporcion.objetivo("cenital", medidas["alto"], medidas["ancho"], medidas["fondo"])
     if rel:
         crudo = ruta.with_name("superior_crudo.png")
@@ -306,7 +355,7 @@ VISTAS_APOYO = (("lateral", "lateral.png", "de lado (mide aquí el fondo de las 
                 ("tres-cuartos", "tres_cuartos.png", "en 3/4 (frente, un costado y la cubierta a la vez: cómo se unen)"))
 
 
-def vistas_apoyo(carpeta: Path, medidas, log=print):
+def vistas_apoyo(carpeta: Path, medidas, log=print, encima=""):
     """La vista de lado y la de 3/4. Las que ya están se reutilizan; una que falla no detiene el plan (sigue con lo que
     haya). AUREO_VISTAS_APOYO=0 las apaga. -> ([(archivo, descripción)], costo)."""
     if config.var("AUREO_VISTAS_APOYO", "1") == "0":
@@ -323,7 +372,8 @@ def vistas_apoyo(carpeta: Path, medidas, log=print):
             log(f"La IA está sacando la vista {que.split(' (')[0]}…")
             try:
                 texto_med = prompts.texto_medidas(vista, medidas["alto"], medidas["ancho"], medidas["fondo"])
-                ruta, meta = image_prep.generar_vista(entrada, destino, vista, "blanco", _extra_imagen(carpeta), None, None, "",
+                ruta, meta = image_prep.generar_vista(entrada, destino, vista, "blanco",
+                                                      " ".join(x for x in (_extra_imagen(carpeta), MONTADO, encima) if x), None, None, "",
                                                       texto_med)
                 costo += float(meta.get("costo_usd") or config.costo_imagen())
                 rel = proporcion.objetivo(vista, medidas["alto"], medidas["ancho"], medidas["fondo"])
@@ -388,11 +438,11 @@ def planificar(medidas, modo="hibrido", animaciones=True, detalle="medio", promp
     tipo = (ficha or {}).get("tipo") or "otro"
     superior = None
     if foto and tipo in ("mueble_cocina", "escritorio"):
-        superior, c = vista_superior(carpeta, medidas, log)
+        superior, c = vista_superior(carpeta, medidas, log, _sobre_la_cubierta(ficha, {"tiene_grifo": tiene_grifo}))
         costo += c
     apoyo = []
     if foto:
-        apoyo, c = vistas_apoyo(carpeta, medidas, log)
+        apoyo, c = vistas_apoyo(carpeta, medidas, log, _sobre_la_cubierta(ficha, {"tiene_grifo": tiene_grifo}))
         costo += c
     perfil = categorias.perfil(categoria or "otro")
     if foto:

@@ -501,5 +501,12 @@ try:
 except Exception as e:
     ok(False, f"y el costo estimado se calcula con ellas ({e!r})")
 
+print("lo que va sobre la cubierta, para la vista desde arriba (el lavaplatos no se borra)")
+from aureo_gen.planificar import _sobre_la_cubierta
+t = _sobre_la_cubierta({"respuestas": [{"id": "cubetas", "valor": "1"}, {"id": "escurridor", "valor": "sí"}, {"id": "llave", "valor": "sí"}]})
+ok("1 stainless steel sink basin" in t and "drainer" in t and "faucet" in t, "cubeta, escurridor y llave")
+ok(_sobre_la_cubierta({"respuestas": [{"id": "cubetas", "valor": "0"}, {"id": "llave", "valor": "no"}]}) == "", "un mueble sin lavaplatos no pide nada")
+ok("faucet (tap)." in _sobre_la_cubierta(None, {"tiene_grifo": True}), "solo la llave, sin hablar de una cubeta")
+
 print("\ntodo bien" if not fallas else f"\n{len(fallas)} fallas")
 sys.exit(1 if fallas else 0)
