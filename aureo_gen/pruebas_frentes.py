@@ -470,7 +470,9 @@ frentes.ajustar(plan, mm)
 caj = sorted([q for q in plan["piezas"] if q["tipo"] == "cajon"], key=lambda q: q["x"])
 ok(all(q["x"] >= 1.8 and q["x"] + q["ancho"] <= 198.2 and q["z"] >= 27.5 and q["z"] + q["alto"] <= 44.3 for q in caj),
    "los cajones van dentro de la caja, no por delante de sus cantos")
-ok(abs(caj[0]["x"] + caj[0]["ancho"] - 53.85) < 0.05 and abs(caj[2]["x"] - 152.15) < 0.05, "las juntas quedan detrás de los aros (54 y 152)")
+ok(abs(caj[0]["x"] + caj[0]["ancho"] - 50.7) < 0.05 and abs(caj[1]["x"] - 57.3) < 0.05 and abs(caj[2]["x"] - 155.3) < 0.05, "los cajones terminan antes de cada aro: al abrirse no lo atraviesan")
+divs = [q for q in plan["piezas"] if q["id"].startswith("division_tras_")]
+ok(len(divs) == 2 and all(d["tipo"] == "panel" and d["ancho"] == 6 and d["z"] == 27.5 for d in divs), "detrás de cada aro va una división fija de madera")
 antes = copy.deepcopy(plan)
 ok(frentes.ajustar(plan, mm) == [] and plan == antes, "una segunda vuelta no cambia nada")
 sobre = {"medidas": {"ancho": 80, "fondo": 40, "alto": 80}, "materiales": [],

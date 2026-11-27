@@ -615,8 +615,9 @@ def juntas_medidas(piezas, m):
         juntas = n.get("divisiones_x") or []
         # una junta medida a menos de 6 cm de un aro o soporte que cruza el frente va detrás de él (se midió en 50 y el aro
         # está centrado en 54: la junta asomaba a su lado)
-        cruzan = [q["x"] + q["ancho"] / 2 for q in piezas if q["tipo"] in ("pata", "panel") and not q.get("padre")
-                  and q["y"] < 0 and q["ancho"] <= 8 and q["z"] < n["z0"] + 1 and q["z"] + q["alto"] > n["z1"] - 1]
+        soportes = [q for q in piezas if q["tipo"] in ("pata", "panel") and not q.get("padre")
+                    and q["y"] < 0 and q["ancho"] <= 8 and q["z"] < n["z0"] + 1 and q["z"] + q["alto"] > n["z1"] - 1]
+        cruzan = [q["x"] + q["ancho"] / 2 for q in soportes]
         juntas = [min(cruzan, key=lambda c: abs(c - j)) if cruzan and min(abs(c - j) for c in cruzan) < 6 else j for j in juntas]
         # un frente de menos de 8 cm no es un cajón ni una puerta (salió uno de 4 cm cuando la ficha decía 4 cajones y
         # eran 3): se une al vecino más angosto, y la junta que lo creó no cuenta
@@ -653,19 +654,53 @@ def juntas_medidas(piezas, m):
             aca.pop(i + 1)
             avisos.append(f"«{a['nombre']}» y «{b['nombre']}» son un solo {'cajón' if tipo == 'cajon' else 'frente'}: "
                           f"la medición no ve junta entre ellos (queda con sus manillas).")
-        # cada unión entre frentes va en la junta medida más cercana (a 6 cm), con 0,3 cm de junta: si no, se ve al lado
-        # del aro que la tapa y no detrás
+        # cada unión entre frentes va en la junta medida más cercana (a 6 cm), con 0,3 cm de junta. Si en esa unión hay un
+        # aro o soporte que cruza el frente, los frentes terminan ANTES de él y detrás va una división fija de madera:
+        # si no, al abrir los cajones atraviesan el aro (Iga, 27-11, con el mueble TV abierto en Jarvis)
         if len(aca) == cantidad:
             for a, b in zip(aca, aca[1:]):
                 union = (a["x"] + a["ancho"] + b["x"]) / 2
+                fin_b = b["x"] + b["ancho"]
+                c = min(soportes, key=lambda q: abs(q["x"] + q["ancho"] / 2 - union)) if soportes else None
+                if c is not None and abs(c["x"] + c["ancho"] / 2 - union) < 6:
+                    x0, x1 = c["x"] - 0.3, c["x"] + c["ancho"] + 0.3
+                    if abs(a["x"] + a["ancho"] - x0) > 0.05 or abs(b["x"] - x1) > 0.05:
+                        _reubicar(piezas, a, a["x"], a["z"], x0 - a["x"], a["alto"])
+                        _reubicar(piezas, b, x1, b["z"], fin_b - x1, b["alto"])
+                        avisos.append(f"«{a['nombre']}» y «{b['nombre']}» terminan antes de «{c['nombre']}»: al abrirse no lo "
+                                      "atraviesan.")
+                    avisos += _division_tras(piezas, c, a)
+                    continue
                 j = min(juntas, key=lambda x: abs(x - union)) if juntas else None
                 if j is None or not 0.1 < abs(j - union) < 6:
                     continue
-                fin_b = b["x"] + b["ancho"]
                 _reubicar(piezas, a, a["x"], a["z"], j - 0.15 - a["x"], a["alto"])
                 _reubicar(piezas, b, j + 0.15, b["z"], fin_b - j - 0.15, b["alto"])
                 avisos.append(f"La junta entre «{a['nombre']}» y «{b['nombre']}» va en x = {j:g} cm, donde se midió.")
     return avisos
+
+
+def _division_tras(piezas, c, frente):
+    """La división fija de madera detrás de un aro o soporte que cruza el frente, entre los dos frentes que separa: del
+    ancho del soporte, de la caja de adentro hacia atrás (o del alto y el fondo de los frentes, si no hay caja)."""
+    caja = next((q for q in piezas if q["tipo"] == "carcasa" and q["x"] <= c["x"] and q["x"] + q["ancho"] >= c["x"] + c["ancho"]
+                 and q["z"] <= frente["z"] + 0.5 and q["z"] + q["alto"] >= frente["z"] + frente["alto"] - 0.5), None)
+    if caja:
+        e = _n(caja.get("espesor")) or 1.8
+        z0, z1, y1, mat = caja["z"] + e, caja["z"] + caja["alto"] - e, caja["y"] + caja["fondo"] - e, caja.get("material")
+    else:
+        z0, z1, y1, mat = frente["z"], frente["z"] + frente["alto"], frente["y"] + frente["fondo"], frente.get("material")
+    i = f"division_tras_{c['id']}"
+    nueva = {"x": round(c["x"], 2), "y": 0.0, "z": round(z0, 2), "ancho": round(c["ancho"], 2), "fondo": round(y1, 2),
+             "alto": round(z1 - z0, 2)}
+    d = next((q for q in piezas if q["id"] == i), None)
+    if d and all(abs(d[k] - v) < 0.05 for k, v in nueva.items()):
+        return []
+    if d:
+        d.update(nueva)
+        return []
+    piezas.append({"id": i, "nombre": f"División detrás de «{c['nombre']}»", "tipo": "panel", "material": mat, **nueva})
+    return [f"Detrás de «{c['nombre']}» va una división fija de madera, entre los frentes."]
 
 
 def huecos_en_frentes(piezas, m):
