@@ -31,11 +31,13 @@ foto) la saca el servidor con Blender (miniatura.py), y al partir se completan l
 import base64
 import hashlib
 import hmac
+import io
 import json
 import os
 import re
 import secrets
 import shutil
+import struct
 import subprocess
 import sys
 import tempfile
@@ -54,6 +56,7 @@ from . import fichas as fi
 from . import lavaplatos as lv
 from . import piezas as pz
 from . import planificar as pl
+from . import telas
 
 DATOS = Path(os.environ.get("AUREO_DATOS", "/data"))
 TRABAJOS, BIBLIOTECA = DATOS / "trabajos", DATOS / "biblioteca"
@@ -62,6 +65,7 @@ CONSTRUIR = Path(__file__).resolve().parent / "construir.py"
 A_USDZ = Path(__file__).resolve().parent / "a_usdz.py"
 MINIATURA = Path(__file__).resolve().parent / "miniatura.py"
 ALIGERAR = Path(__file__).resolve().parent / "aligerar.py"
+RETEXTURAR = Path(__file__).resolve().parent / "retexturar.py"
 DEMO = os.environ.get("AUREO_DEMO_URL", "http://demo-aureo:8000")     # el servicio «desde una foto», por la red interna
 # su carpeta de trabajos, montada en solo lectura: la foto original no la entrega por la red (solo la imagen limpia y el GLB)
 DEMO_TRABAJOS = Path(os.environ.get("AUREO_DEMO_TRABAJOS", "/demo-trabajos"))
@@ -507,8 +511,10 @@ def pieza_a_biblioteca(id_, p, plan=None, autor="", auto=False, nombre="", categ
 
 
 def es_desde_foto(d):
-    """Un trabajo que vino de «desde una foto» (demo-aureo): su única pieza de Meshy es el mueble entero."""
-    return bool((d.get("origen") or {}).get("demo_aureo"))
+    """Un trabajo que vino de «desde una foto» (demo-aureo), o una versión con otra textura de uno de ellos: su única pieza
+    de Meshy es el mueble entero."""
+    o = d.get("origen") or {}
+    return bool(o.get("demo_aureo") or o.get("retexturado_de"))
 
 
 def quitar_muebles_de_la_biblioteca():
@@ -731,6 +737,124 @@ def desde_foto(b):
     return d
 
 
+# ---------------- texturas (Iga, 27-11: cambiar la textura de un mueble de Meshy por una de la biblioteca) ----------------
+AJUSTES_TEXTURA = {"escala": (0.25, 4.0, 1.0), "relieve": (0.0, 1.0, 0.35), "tono": (0.0, 1.0, 0.35), "brillo": (0.5, 1.6, 1.0),
+                   "contraste": (0.5, 1.6, 1.0), "saturacion": (0.0, 2.0, 1.0), "matiz": (-180.0, 180.0, 0.0),
+                   "umbral": (0.0, 120.0, 40.0)}
+ARCHIVO_TEXTURA = ("trama.jpg", "normal.jpg", "aspereza.jpg")
+
+
+def texturas():
+    """Las texturas de la biblioteca (por ahora, las tramas de tela de telas.py) para elegir en Jarvis."""
+    return [{"id": i, "nombre": t.get("nombre") or i, "parecido": t.get("parecido") or "", "fuente": t.get("fuente") or "",
+             "muestra_cm": [round(t["mm"][0] / 10, 1), round(t["mm"][1] / 10, 1)] if t.get("mm") else None, "tipo": "tela"}
+            for i, t in telas.catalogo().items()]
+
+
+def ajustes_textura(b):
+    """Los ajustes pedidos, dentro de sus rangos (lo que no viene, con su valor de siempre)."""
+    a = {}
+    for k, (lo, hi, defecto) in AJUSTES_TEXTURA.items():
+        try:
+            v = float(b.get(k, defecto))
+        except (TypeError, ValueError):
+            v = defecto
+        a[k] = round(min(max(v, lo), hi), 3)
+    return a
+
+
+def color_de_glb(glb: Path):
+    """La imagen de color (baseColorTexture) de un GLB, como imagen de Pillow."""
+    from PIL import Image
+    datos = glb.read_bytes()
+    largo = struct.unpack("<I", datos[12:16])[0]
+    j = json.loads(datos[20:20 + largo])
+    inicio = 20 + largo + 8
+    mat = (j.get("materials") or [{}])[0]
+    tex = ((mat.get("pbrMetallicRoughness") or {}).get("baseColorTexture") or {}).get("index")
+    if tex is None:
+        raise ValueError("El modelo no tiene textura de color.")
+    vista = j["bufferViews"][j["images"][j["textures"][tex]["source"]]["bufferView"]]
+    a = inicio + vista.get("byteOffset", 0)
+    return Image.open(io.BytesIO(datos[a:a + vista["byteLength"]])).convert("RGB")
+
+
+def mascara_tapiz(glb: Path, destino: Path, umbral=40.0):
+    """Dónde va la textura nueva (blanco) y dónde no (negro): todo, menos lo casi negro de la piel del modelo (las patas
+    de metal negro del Arko), sin puntitos sueltos y un poco más ancho. umbral 0 = todo el mueble. -> parte con textura."""
+    import numpy as np
+    from PIL import Image, ImageFilter
+    color = color_de_glb(glb)
+    lum = np.asarray(color, dtype=np.float32).mean(2)
+    oscuro = Image.fromarray(((lum < umbral) * 255).astype(np.uint8))
+    oscuro = oscuro.filter(ImageFilter.MinFilter(7)).filter(ImageFilter.MaxFilter(11))
+    tapiz = Image.fromarray(255 - np.asarray(oscuro)).filter(ImageFilter.GaussianBlur(2))
+    tapiz.save(destino)
+    return round(float((np.asarray(tapiz) > 128).mean()), 3)
+
+
+def retexturar(id_, b):
+    """Una versión nueva de un mueble de Meshy con otra textura y otros colores: un trabajo aparte (el original no se toca),
+    con la misma foto y el mismo plan. Se hornea con Blender (retexturar.py) fuera del pedido. -> el trabajo nuevo."""
+    d = leer(id_)
+    if not es_desde_foto(d) or d.get("estado") != "listo":
+        raise ValueError("Solo se cambia la textura de un mueble de Meshy terminado.")
+    origen = carpeta(id_) / "resultado" / "modelo.glb"
+    if not origen.exists():
+        raise ValueError("Ese mueble no tiene modelo.")
+    tela = str(b.get("tela") or "")
+    cat = telas.catalogo()
+    if tela and tela not in cat:
+        raise ValueError("Esa textura no está en la biblioteca.")
+    a = ajustes_textura(b)
+    if not tela and (a["brillo"], a["contraste"], a["saturacion"], a["matiz"]) == (1.0, 1.0, 1.0, 0.0):
+        raise ValueError("Elige una textura o cambia algún color.")
+    nombre_base = re.sub(r"\s*·\s*(con|textura) .*$", "", d.get("nombre") or "Mueble")
+    detalle = cat[tela]["nombre"].lower() if tela else "colores ajustados"
+    sufijo = f" · con {detalle}"
+    nuevo = {"id": nuevo_id("t"), "nombre": nombre_base[:80 - len(sufijo)].rstrip() + sufijo, "autor": str(b.get("autor") or "")[:80],
+             "creado": ahora(), "estado": "construyendo", "error": None, "ficha": d.get("ficha"), "estimado": None,
+             "progreso": [{"t": ahora(), "texto": "Poniendo la textura y horneando la piel del mueble…"}],
+             "costo_usd": 0, "plan": d.get("plan"), "entrada": d.get("entrada"),
+             "resultado": {k: v for k, v in (d.get("resultado") or {}).items() if k in ("piezas", "meshy", "medidas")},
+             "origen": {"retexturado_de": id_, "tela": tela, "ajustes": a,
+                        "demo_aureo_de": (d.get("origen") or {}).get("demo_aureo") or (d.get("origen") or {}).get("demo_aureo_de")}}
+    c = carpeta(nuevo["id"])
+    (c / "resultado").mkdir(parents=True)
+    (c / "piezas").mkdir()
+    for f in list(carpeta(id_).glob("foto.*")) + [carpeta(id_) / "frontal.png"]:
+        if f.is_file():
+            shutil.copy2(f, c / f.name)
+    for f in (carpeta(id_) / "piezas").glob("mueble*"):
+        shutil.copy2(f, c / "piezas" / f.name)          # lo de Meshy, para no volver a pagarlo
+    escribir(nuevo)
+    threading.Thread(target=hilo_retexturar, args=(nuevo["id"], origen, tela, a), daemon=True).start()
+    return nuevo
+
+
+def hilo_retexturar(id_, origen: Path, tela, a):
+    c = carpeta(id_)
+    try:
+        masc = c / "mascara.png"
+        parte = mascara_tapiz(origen, masc, a["umbral"])
+        args = [origen, c / "resultado" / "modelo.glb", masc] + (["--tela", telas.catalogo()[tela]["carpeta"]] if tela else [])
+        for k in ("escala", "relieve", "tono", "brillo", "contraste", "saturacion", "matiz"):
+            args += [f"--{k}", a[k]]
+        with CONVERSIONES:
+            r = blender(*args, timeout=900, script=RETEXTURAR)
+        linea = next((x for x in (r.stdout + r.stderr).splitlines() if x.startswith("[retexturar] {")), "")
+        if r.returncode != 0 or not linea:
+            raise RuntimeError(next((x for x in reversed((r.stdout + r.stderr).splitlines()) if x.strip()), "sin detalle")[:300])
+        informe = json.loads(linea[len("[retexturar] "):]) | {"parte_con_textura": parte}
+        shutil.copy2(c / "resultado" / "modelo.glb", c / "piezas" / "mueble.glb")
+        d = leer(id_)
+        cambiar(id_, estado="listo", progreso=[], resultado=(d.get("resultado") or {}) | {"retexturado": informe})
+        usdz_de_trabajo(id_)
+    except Exception as e:
+        traceback.print_exc()
+        cambiar(id_, estado="fallo", error=f"No se pudo cambiar la textura: {mensaje_humano(e)}"[:300])
+
+
 def aligerar(entrada: Path, salida: Path, tris=100_000):
     """El modelo liviano para el visor, la realidad aumentada y el USDZ (aligerar.py). -> lo que hizo."""
     with CONVERSIONES:
@@ -847,6 +971,14 @@ class Manejador(BaseHTTPRequestHandler):
             return self._trabajos(metodo, partes[2:], q, b)
         if partes[:2] == ["v2", "biblioteca"]:
             return self._biblioteca(metodo, partes[2:], q, b)
+        if partes == ["v2", "texturas"] and metodo == "GET":
+            return self._json(200, texturas())
+        if len(partes) == 4 and partes[:2] == ["v2", "texturas"] and partes[3] == "archivo" and metodo == "GET":
+            t = telas.catalogo().get(partes[2])
+            f = q.get("f", "")
+            if not t or f not in ARCHIVO_TEXTURA or not (t["carpeta"] / f).is_file():
+                return self._json(404, {"error": "Esa textura no existe."})
+            return self._archivo(t["carpeta"] / f, "image/jpeg")
         if partes == ["v2", "usdz"] and metodo == "POST":
             return self._json(200, convertir_suelto(b))
         return self._json(404, {"error": "Ruta desconocida."})
@@ -913,6 +1045,13 @@ class Manejador(BaseHTTPRequestHandler):
                 d.setdefault("resultado", {})["usdz"] = informe["bytes"]
                 escribir(d)
             return self._json(200, con_archivos(d))
+        if accion == "retexturar":
+            if ocupado:
+                return self._json(409, {"error": "El trabajo está ocupado: espera a que termine."})
+            try:
+                return self._json(201, con_archivos(retexturar(id_, b)))
+            except ValueError as e:
+                return self._json(400, {"error": str(e)})
         if accion == "imagen":
             if ocupado or d["estado"] != "ficha_lista":
                 return self._json(409, {"error": "La imagen se rehace mientras se revisa la ficha."})
@@ -1042,6 +1181,10 @@ def reconciliar():
     """Lo que quedó a medias por un reinicio se marca como fallido (con el plan intacto, se puede volver a construir)."""
     for f in TRABAJOS.glob("*/estado.json"):
         d = json.loads(f.read_text(encoding="utf-8"))
+        if d.get("estado") == "construyendo" and (d.get("origen") or {}).get("retexturado_de"):
+            d["estado"], d["error"] = "fallo", "El servicio se reinició mientras se cambiaba la textura. Vuelve a pedirlo."
+            escribir(d)
+            continue
         if d.get("estado") == "construyendo" and (d.get("origen") or {}).get("demo_aureo"):
             # un mueble de Meshy que se estaba aligerando: se termina de nuevo (ya está pagado y descargado)
             threading.Thread(target=terminar_desde_foto, args=(d["id"],), daemon=True).start()
