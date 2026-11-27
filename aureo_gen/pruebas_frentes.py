@@ -380,5 +380,18 @@ ok(abs(grosor - 5.0) < 0.3, f"el frente mide 5 cm en la esquina (midió {grosor:
 cuerpo = [b for b in pf if b["tipo"] == "lleno"][0]
 ok(not cuerpo.get("cara_arriba"), "un cuerpo sin diagonal no tiene cara de arriba")
 
+print("paredes repetidas de una carcasa y el tramo de atrás de un aro dibujado aparte")
+plan = {"medidas": {"ancho": 200, "fondo": 47, "alto": 50}, "materiales": [],
+        "piezas": [pieza("caja", "carcasa", 0, 0, 25.7, 200, 47, 22.2, espesor=1.8),
+                   pieza("costado", "panel", 0, 1.8, 25.7, 1.8, 43.4, 22.2), pieza("fondo", "panel", 0, 45.2, 25.7, 200, 1.8, 19.3),
+                   pieza("piso", "panel", 1.8, 1.8, 24.8, 196.4, 43.4, 1.8), pieza("division", "panel", 99, 1.8, 27.5, 1.8, 43, 18.6),
+                   pieza("aro", "pata", 51.5, -1.5, 0, 5, 50, 50, material="bronce", forma="marco"),
+                   pieza("apoyo", "panel", 58, 22, 11, 2.5, 3, 14.6, material="bronce"),
+                   pieza("barra_lejos", "panel", 100, 22, 11, 2.5, 3, 14.6, material="bronce")]}
+frentes.ajustar(plan)
+ok(all(de(plan, i) is None for i in ("costado", "fondo", "piso")), "las paredes repetidas de la carcasa no van")
+ok(de(plan, "division") is not None, "una división de adentro sí va")
+ok(de(plan, "apoyo") is None and de(plan, "barra_lejos") is not None, "el apoyo pegado al aro no va; uno lejos, sí")
+
 print("\ntodo bien" if not fallas else f"\n{len(fallas)} fallas")
 sys.exit(1 if fallas else 0)

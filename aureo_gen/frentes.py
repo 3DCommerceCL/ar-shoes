@@ -367,21 +367,69 @@ def tableros_en_perfil(plan):
         if abs(nuevo - t["z"]) > 0.05:
             avisos.append(f"«{t['nombre']}» estaba donde la imagen muestra el fondo (z {t['z']:g}); va a z {nuevo:g}.")
             t["z"] = nuevo
-    # un tablero que llena toda su franja (la repisa sola) no se come la cara de arriba: esa faja clara es su cubierta
-    # vista desde un poco más alto, no grosor
-    for t in plan["piezas"]:
-        if t["tipo"] not in ("repisa", "panel") or t.get("padre") or t["ancho"] < 0.6 * A:
+    # una franja llena sin frentes y con UN solo tablero horizontal es ese tablero: va desde abajo de la franja y con el
+    # grosor de su frente, sin la cara de arriba que se ve por la perspectiva (el mueble TV de FurniMesh: la IA lo hizo
+    # de 9,8 cm, o de 1,8 cm pegado arriba a 18,2 cm; su frente, medido en la esquina, son 4,2 cm a 9,3 del piso)
+    horizontal = lambda t: (t["tipo"] in ("repisa", "panel") and not t.get("padre") and t["ancho"] >= 0.6 * A
+                            and t["fondo"] > t["alto"])
+    for b in llenas:
+        cruza = lambda t: min(t["z"] + t["alto"], b["z1"]) - max(t["z"], b["z0"]) > 0.3
+        tableros = [t for t in plan["piezas"] if horizontal(t) and cruza(t)]
+        frentes = [t for t in plan["piezas"] if t["tipo"] in ("cajon", "puerta", "carcasa") and cruza(t)]
+        if len(tableros) != 1 or frentes:
             continue
-        b = next((b for b in llenas if b.get("cara_arriba") and abs(t["z"] - b["z0"]) < 0.6
-                  and abs(t["z"] + t["alto"] - b["z1"]) < 0.6), None)
-        if not b:
-            continue
-        grueso = round(b["z1"] - b["z0"] - b["cara_arriba"], 2)
-        if grueso >= 1.5 and abs(grueso - t["alto"]) > 0.05:
-            avisos.append(f"«{t['nombre']}»: {grueso:g} cm de grosor; los {b['cara_arriba']:g} cm de más arriba en la imagen "
-                          "son su cubierta vista desde un poco más alto.")
+        t = tableros[0]
+        grueso = round(b["z1"] - b["z0"] - (b.get("cara_arriba") or 0), 2)
+        if grueso >= 1.5 and (abs(grueso - t["alto"]) > 0.05 or abs(t["z"] - b["z0"]) > 0.05):
+            avisos.append(f"«{t['nombre']}»: va de z {b['z0']:g} con {grueso:g} cm de grosor, el de su frente en la imagen"
+                          + (f" (los {b['cara_arriba']:g} cm de más arriba son su cubierta vista desde un poco más alto)."
+                             if b.get("cara_arriba") else "."))
             t["z"], t["alto"] = b["z0"], grueso
     return avisos
+
+
+def paredes_repetidas(piezas):
+    """Una carcasa ya trae costados, piso, techo y fondo: un panel suelto en el mismo lugar que una de sus paredes la
+    repite (sus caras quedan en el mismo plano y parpadean, y un piso de más asoma bajo el cuerpo). El mueble TV de
+    FurniMesh, 27-11: la IA puso la carcasa del cuerpo y además sus dos costados, su fondo y su piso aparte."""
+    avisos, quitar = [], []
+    for c in [p for p in piezas if p["tipo"] == "carcasa"]:
+        e = _n(c.get("espesor")) or 1.8
+        x0, x1, y0, y1, z0, z1 = c["x"], c["x"] + c["ancho"], c["y"], c["y"] + c["fondo"], c["z"], c["z"] + c["alto"]
+        losas = [((x0 - 0.5, x0 + e + 0.5), (y0 - 1, y1 + 1), (z0 - 1, z1 + 1)),        # costado izquierdo
+                 ((x1 - e - 0.5, x1 + 0.5), (y0 - 1, y1 + 1), (z0 - 1, z1 + 1)),        # costado derecho
+                 ((x0 - 1, x1 + 1), (y0 - 1, y1 + 1), (z0 - 1, z0 + e + 1)),            # piso
+                 ((x0 - 1, x1 + 1), (y0 - 1, y1 + 1), (z1 - e - 1, z1 + 1)),            # techo
+                 ((x0 - 1, x1 + 1), (y1 - e - 0.5, y1 + 0.5), (z0 - 1, z1 + 1))]        # fondo
+        for p in piezas:
+            if p is c or p["tipo"] not in ("panel", "repisa") or p.get("padre") or p.get("animar"):
+                continue
+            caja = ((p["x"], p["x"] + p["ancho"]), (p["y"], p["y"] + p["fondo"]), (p["z"], p["z"] + p["alto"]))
+            for losa in losas:
+                if all(lo - 0.01 <= a and b <= hi + 0.01 for (a, b), (lo, hi) in zip(caja, losa)):
+                    quitar.append(p["id"])
+                    avisos.append(f"Se quitó «{p['nombre']}»: repetía una pared de «{c['nombre']}».")
+                    break
+    _quitar(piezas, quitar)
+    return avisos
+
+
+def pegados_al_aro(piezas):
+    """Lo que se ve del aro por detrás, entre los tableros (su tramo de atrás en perspectiva), la IA lo dibuja a veces
+    como un apoyo aparte del mismo metal, unos centímetros al lado del aro. Una pieza fija angosta del material de un aro
+    y a menos de 12 cm de él no va."""
+    aros = [p for p in piezas if p["tipo"] == "pata" and p.get("forma") == "marco"]
+    quitar = []
+    for p in piezas:
+        if p in aros or p.get("padre") or p.get("animar") or p["tipo"] not in ("panel", "pata", "cilindro"):
+            continue
+        if p["ancho"] > 6 or p["fondo"] > 6:
+            continue
+        cx = p["x"] + p["ancho"] / 2
+        if any(a.get("material") == p.get("material") and abs(cx - (a["x"] + a["ancho"] / 2)) < 12 for a in aros):
+            quitar.append(p["id"])
+    _quitar(piezas, quitar)
+    return [f"Se quitó «{i}»: era el tramo de atrás de un aro visto en perspectiva." for i in quitar]
 
 
 def cuerpo_hueco(piezas, espesor=1.8, junta=0.3):
@@ -693,6 +741,8 @@ def ajustar(plan, m=None):
     avisos += insertos(piezas)
     avisos += tableros_en_perfil(plan)
     avisos += cuerpo_hueco(piezas)
+    avisos += paredes_repetidas(piezas)
+    avisos += pegados_al_aro(piezas)
     avisos += frentes_centrados(piezas)
     avisos += manillas(piezas)
     avisos += aros(piezas)
