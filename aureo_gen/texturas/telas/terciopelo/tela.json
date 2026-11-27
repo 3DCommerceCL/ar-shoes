@@ -1,0 +1,13 @@
+{
+ "id": "terciopelo",
+ "nombre": "Terciopelo",
+ "parecido": "de pelo corto, suave, con brillo al mirarlo de lado; también chenille, felpa y microfibra",
+ "fuente": "Poly Haven, velour_velvet (CC0, https://polyhaven.com/a/velour_velvet)",
+ "mm": [
+  284.2,
+  273.5
+ ],
+ "gris": 0.8,
+ "brillo": 1.0,
+ "brillo_aspereza": 0.35
+}

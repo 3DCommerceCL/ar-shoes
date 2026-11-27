@@ -16,9 +16,17 @@ Trabajos (/data/trabajos/<id>):
 Biblioteca (/data/biblioteca/<id>): muebles, piezas paramétricas, piezas de Meshy y modelos importados, para reusarlos.
   GET /v2/biblioteca · POST /v2/biblioteca (desde un trabajo) · POST /v2/biblioteca/importar · GET …/<id>/archivo?f=…
   POST /v2/biblioteca/<id>/miniatura · DELETE /v2/biblioteca/<id>
+  Cada pieza que Meshy modela queda sola en la biblioteca (Iga, 26-11-2026: «se guardan los grifos generados en la
+  biblioteca»), una vez por modelo; en el plan, una pieza puede tomar un modelo de la biblioteca en vez de Meshy o Blender.
+  Reconstruir reutiliza lo que Meshy ya modeló en el trabajo («modeladas»), salvo que la pieza diga «rehacer».
 USDZ para la realidad aumentada del iPhone (a_usdz.py, Y arriba, en metros, comprobado contra el GLB):
   cada mueble terminado sale con resultado/modelo.usdz · POST /v2/trabajos/<id>/usdz (los de antes)
   POST /v2/biblioteca/<id>/usdz · POST /v2/usdz {glb, nombre, animar} (un GLB cualquiera, sin guardarlo)
+Los muebles hechos «desde una foto» (todo con Meshy, en demo-aureo) también son muebles (Iga, 26-11-2026: «que los de IA +
+Meshy también aparezcan en Mis muebles, con la imagen que usaron de referencia»):
+  POST /v2/trabajos/desde-foto {slug, nombre, autor} → un trabajo terminado con la foto, la imagen limpia, el GLB y su USDZ
+Miniaturas de la biblioteca: las saca el navegador al guardar a mano; lo que entra solo (piezas de Meshy, importados sin
+foto) la saca el servidor con Blender (miniatura.py), y al partir se completan las que falten.
 """
 import base64
 import hashlib
@@ -34,14 +42,16 @@ import tempfile
 import threading
 import time
 import traceback
+import urllib.request
 from concurrent.futures import ThreadPoolExecutor
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 from urllib.parse import parse_qs, urlparse
 
-from generator import config
+from generator import config, gltf_scale
 
 from . import fichas as fi
+from . import lavaplatos as lv
 from . import piezas as pz
 from . import planificar as pl
 
@@ -50,6 +60,11 @@ TRABAJOS, BIBLIOTECA = DATOS / "trabajos", DATOS / "biblioteca"
 BLENDER = os.environ.get("BLENDER", "/opt/blender/blender")
 CONSTRUIR = Path(__file__).resolve().parent / "construir.py"
 A_USDZ = Path(__file__).resolve().parent / "a_usdz.py"
+MINIATURA = Path(__file__).resolve().parent / "miniatura.py"
+ALIGERAR = Path(__file__).resolve().parent / "aligerar.py"
+DEMO = os.environ.get("AUREO_DEMO_URL", "http://demo-aureo:8000")     # el servicio «desde una foto», por la red interna
+# su carpeta de trabajos, montada en solo lectura: la foto original no la entrega por la red (solo la imagen limpia y el GLB)
+DEMO_TRABAJOS = Path(os.environ.get("AUREO_DEMO_TRABAJOS", "/demo-trabajos"))
 VENTANA = 300
 ID = re.compile(r"^[a-z0-9-]{6,40}$")
 CANDADO = threading.Lock()
@@ -87,6 +102,39 @@ def hacer_usdz(glb: Path, destino: Path, nombre="", animar=False):
         return informe
 
 
+def hacer_miniatura(glb: Path, destino: Path):
+    """La miniatura de la biblioteca hecha aquí con Blender (miniatura.py), para lo que entra sin pasar por el navegador:
+    las piezas de Meshy que se guardan solas y los modelos importados sin foto. -> True si quedó."""
+    with CONVERSIONES:
+        tmp = destino.with_name("miniatura.tmp.jpg")
+        try:
+            r = blender(glb, tmp, timeout=300, script=MINIATURA)
+        except subprocess.TimeoutExpired:
+            tmp.unlink(missing_ok=True)
+            return False
+        if r.returncode != 0 or not tmp.exists() or tmp.stat().st_size < 1000:
+            tmp.unlink(missing_ok=True)
+            print(f"miniatura de {glb}: no salió ({(r.stdout + r.stderr).strip().splitlines()[-1:]})", flush=True)
+            return False
+        tmp.replace(destino)
+        return True
+
+
+def miniatura_en_segundo_plano(c: Path):
+    if (c / "modelo.glb").exists() and not (c / "miniatura.jpg").exists():
+        threading.Thread(target=hacer_miniatura, args=(c / "modelo.glb", c / "miniatura.jpg"), daemon=True).start()
+
+
+def miniaturas_que_faltan():
+    """Al partir: los modelos de la biblioteca sin miniatura (las piezas que entraron solas antes de esto). -> cuántas."""
+    n = 0
+    for f in sorted(BIBLIOTECA.glob("*/asset.json")):
+        c = f.parent
+        if (c / "modelo.glb").exists() and not (c / "miniatura.jpg").exists() and hacer_miniatura(c / "modelo.glb", c / "miniatura.jpg"):
+            n += 1
+    return n
+
+
 def ahora():
     return time.strftime("%Y-%m-%dT%H:%M:%S%z")
 
@@ -108,12 +156,18 @@ def escribir(d):
     tmp.replace(carpeta(d["id"]) / "estado.json")
 
 
+def modeladas(id_):
+    """Las piezas que Meshy ya modeló en este trabajo: reconstruir las reutiliza sin volver a pagar."""
+    return sorted(f.name[:-len("_meshy.glb")] for f in (carpeta(id_) / "piezas").glob("*_meshy.glb"))
+
+
 def con_archivos(d):
-    """Qué imágenes tiene el trabajo, para que la pantalla no pida lo que no existe."""
+    """Qué imágenes tiene el trabajo, para que la pantalla no pida lo que no existe, y qué piezas ya están modeladas."""
     c = carpeta(d["id"])
     foto = next(iter(c.glob("foto.*")), None)
     return d | {"archivos": {"foto": foto.name if foto else "", "frontal": (c / "frontal.png").exists(),
-                             "superior": (c / "superior.png").exists(), "usdz": (c / "resultado" / "modelo.usdz").exists()}}
+                             "superior": (c / "superior.png").exists(), "usdz": (c / "resultado" / "modelo.usdz").exists()},
+                "modeladas": modeladas(d["id"])}
 
 
 def cambiar(id_, **cambios):
@@ -202,7 +256,7 @@ def hilo_planificar(id_, prompt_extra=""):
                                        log=lambda t: avance(id_, t), ficha=d.get("ficha"), de_biblioteca=planes_biblioteca())
         costo = (d.get("costo_usd") or 0) + (info.get("costo_imagen_usd") or 0)
         cambiar(id_, estado="plan_listo", plan=plan, informe=info, costo_usd=round(costo, 4), error=None,
-                nombre=d.get("nombre") or plan.get("nombre"), estimado=pl.costo_estimado(plan))
+                nombre=d.get("nombre") or plan.get("nombre"), estimado=pl.costo_estimado(plan, modeladas(id_)))
         avance(id_, f"Plan listo: {len(plan['piezas'])} piezas.")
     except Exception as ex:
         traceback.print_exc()
@@ -258,17 +312,25 @@ def construir(id_):
 
     def una(p):
         cruda = dir_piezas / f"{p['id']}_meshy.glb"
-        if cruda.exists():                       # reconstruir no vuelve a pagar: se lleva a la medida de ahora
-            avance(id_, f"{p['nombre']}: ya estaba modelada, se reutiliza a su medida.")
+        if cruda.exists() and not p.get("rehacer"):   # reconstruir no vuelve a pagar: se lleva a la medida de ahora
+            avance(id_, f"{p['nombre']}: ya estaba modelada, se reutiliza a su medida (sin costo).")
             return p["id"], pz.escalar_a(cruda, p, dir_piezas / f"{p['id']}.glb"), 0
-        avance(id_, f"{p['nombre']}: la IA hace el primer plano de la pieza…")
-        img = pz.primer_plano(p, dir_piezas, foto)
-        avance(id_, f"{p['nombre']}: Meshy la está modelando (detalle {p['detalle']})…")
-        tipo_mat = next((m["tipo"] for m in plan["materiales"] if m["id"] == p.get("material")), "")
-        glb, info = pz.modelar(p, img, dir_piezas, metalico=tipo_mat in ("metal", "cromo"))
+        try:
+            avance(id_, f"{p['nombre']}: la IA hace el primer plano de la pieza…")
+            img = pz.primer_plano(p, dir_piezas, foto)
+            avance(id_, f"{p['nombre']}: Meshy la está modelando (detalle {p['detalle']})…")
+            tipo_mat = next((m["tipo"] for m in plan["materiales"] if m["id"] == p.get("material")), "")
+            glb, info = pz.modelar(p, img, dir_piezas, metalico=tipo_mat in ("metal", "cromo"))
+        except Exception as e:
+            if not cruda.exists():
+                raise
+            # se pidió rehacerla y Meshy falló: queda la que ya estaba (pagada), no una de geometría
+            avance(id_, f"{p['nombre']}: no se pudo rehacer ({mensaje_humano(e)}); se usa la que ya estaba.")
+            return p["id"], pz.escalar_a(cruda, p, dir_piezas / f"{p['id']}.glb"), 0
         avance(id_, f"{p['nombre']}: lista ({info.get('creditos', '?')} créditos), a su medida.")
         return p["id"], glb, config.costo_imagen() + 0.65
 
+    nuevas = []
     if unicas:
         avance(id_, f"{len(unicas)} pieza(s) van a Meshy: se generan en paralelo.")
         with ThreadPoolExecutor(max_workers=3) as ex:
@@ -277,9 +339,27 @@ def construir(id_):
                     pid, glb, c = fut.result()
                     hechas[pid] = glb
                     costo += c
+                    if c:
+                        nuevas.append(pid)
                 except Exception as e:
                     traceback.print_exc()
                     avance(id_, f"Una pieza de Meshy falló ({mensaje_humano(e)}): se arma con geometría.")
+    # lo que Meshy hizo recién queda en la biblioteca, para otros muebles, y no se vuelve a hacer en la próxima vuelta
+    for pid in nuevas:
+        p = next(x for x in lista if x["id"] == pid)
+        try:
+            if pieza_a_biblioteca(id_, p, plan, d.get("autor") or "", auto=True):
+                avance(id_, f"{p['nombre']}: quedó en la biblioteca, para usarla en otros muebles.")
+        except Exception as e:
+            traceback.print_exc()
+            avance(id_, f"Aviso: {p['nombre']} no se pudo guardar en la biblioteca ({mensaje_humano(e)}).")
+    if nuevas:
+        with CANDADO:
+            guardado = leer(id_)
+            for q in (guardado.get("plan") or {}).get("piezas", []):
+                if q["id"] in nuevas:
+                    q.pop("rehacer", None)
+            escribir(guardado)
     for p in lista:
         if p["metodo"] == "meshy" and not p.get("glb"):
             fuente = hechas.get(p.get("igual_a") or p["id"])
@@ -321,9 +401,10 @@ def construir(id_):
         usdz = hacer_usdz(salida / "modelo.glb", salida / "modelo.usdz", d.get("nombre") or "Mueble")
     except Exception as e:
         avance(id_, f"Aviso: {mensaje_humano(e)}")
-    cambiar(id_, estado="listo", error=None, costo_usd=round(costo, 4),
+    plan_guardado = leer(id_).get("plan") or plan
+    cambiar(id_, estado="listo", error=None, costo_usd=round(costo, 4), estimado=pl.costo_estimado(plan_guardado, modeladas(id_)),
             resultado={"piezas": piezas, "medidas": medidas, "bytes": (salida / "modelo.glb").stat().st_size,
-                       "meshy": sorted(hechas), "usdz": usdz.get("bytes", 0)})
+                       "meshy": sorted(hechas), "nuevas": nuevas, "usdz": usdz.get("bytes", 0)})
     avance(id_, "Listo.")
 
 
@@ -353,6 +434,107 @@ def poner_miniatura(c: Path, dato):
             (c / "miniatura.jpg").write_bytes(b)
 
 
+def huella(f: Path):
+    h = hashlib.md5()
+    with open(f, "rb") as x:
+        for bloque in iter(lambda: x.read(1 << 20), b""):
+            h.update(bloque)
+    return h.hexdigest()
+
+
+def medidas_glb(glb: Path):
+    """Lo que mide de verdad la malla (cm), no la caja de la pieza, que es más holgada (la llave cabe en 10 × 22 × 31 y
+    mide 7,6 × 18,2 × 31)."""
+    x, y, z = gltf_scale.dimensiones(gltf_scale.leer_glb(glb)[0])
+    return {"ancho": round(x * 100, 1), "fondo": round(z * 100, 1), "alto": round(y * 100, 1)}
+
+
+def categoria_pieza(p):
+    """Para encontrarla en la biblioteca al elegir: qué clase de pieza es."""
+    nombre = (p.get("nombre") or "").lower()
+    tipo = p.get("era") or p.get("tipo")
+    if lv.es_llave(p):
+        return "Llave o grifo"
+    if tipo == "tirador" or any(w in nombre for w in ("manilla", "tirador", "pomo", "perilla", "jalador")):
+        return "Manilla o tirador"
+    if tipo == "pata" or re.search(r"(?<![a-záéíóúñ])patas?(?![a-záéíóúñ])", nombre):
+        return "Pata"
+    if tipo == "cojin" or "cojín" in nombre or "cojin" in nombre:
+        return "Cojín"
+    return "Pieza"
+
+
+def pieza_a_biblioteca(id_, p, plan=None, autor="", auto=False, nombre="", categoria="", miniatura=None):
+    """Una pieza de Meshy de un trabajo → la biblioteca (pieza_meshy), para usarla en otros muebles sin volver a pagarla.
+    Cada modelo entra una vez: el trabajo anota qué pieza guardó y con qué archivo de Meshy (su huella), así lo guardado
+    solo y lo guardado a mano no se duplican. Lo que se guardó solo y alguien borró no vuelve a entrar solo; guardarlo a
+    mano sí lo vuelve a poner. -> el asset, o None cuando era automático y ya estaba (o se borró)."""
+    pid = p.get("igual_a") or p["id"]
+    dir_piezas = carpeta(id_) / "piezas"
+    glb, crudo = dir_piezas / f"{pid}.glb", dir_piezas / f"{pid}_meshy.glb"
+    if not glb.exists():
+        raise ValueError("Esa pieza no tiene modelo de Meshy en este mueble.")
+    marca = huella(crudo if crudo.exists() else glb)
+    previo = (leer(id_).get("en_biblioteca") or {}).get(pid) or {}
+    if previo.get("huella") == marca:
+        a = leer_asset(previo.get("id"))
+        if auto or a:
+            return None if auto else a
+    q = next((x for x in (plan or {}).get("piezas", []) if x["id"] == pid), p)
+    meta = {"id": nuevo_id("pieza"), "tipo": "pieza_meshy", "nombre": str(nombre or q.get("nombre") or pid)[:80],
+            "categoria": str(categoria or categoria_pieza(q))[:40], "autor": str(autor)[:80], "creado": ahora(),
+            "medidas": medidas_glb(glb), "descripcion": str(q.get("descripcion") or "")[:600],
+            "origen": {"trabajo": id_, "pieza": pid, "auto": bool(auto)}}
+    if plan and any(x["id"] == pid for x in plan.get("piezas", [])):
+        meta["plan"] = pz.subplan(plan, pid)
+    c = BIBLIOTECA / meta["id"]
+    c.mkdir(parents=True)
+    shutil.copy2(glb, c / "modelo.glb")
+    if (dir_piezas / f"{pid}_cerca.png").exists():
+        shutil.copy2(dir_piezas / f"{pid}_cerca.png", c / "cerca.png")
+    poner_miniatura(c, miniatura)
+    guardar_asset(meta)
+    miniatura_en_segundo_plano(c)
+    with CANDADO:
+        d = leer(id_)
+        d.setdefault("en_biblioteca", {})[pid] = {"id": meta["id"], "huella": marca}
+        escribir(d)
+    return meta
+
+
+def importar_piezas_hechas():
+    """Las piezas que Meshy hizo antes de que se guardaran solas (26-11-2026) entran a la biblioteca una vez, con el
+    nombre que tienen en su mueble. Una que ya se había guardado a mano (sin la pieza anotada) se reconoce por trabajo y
+    nombre, y no se duplica. -> cuántas entraron."""
+    existentes = [json.loads(f.read_text(encoding="utf-8")) for f in BIBLIOTECA.glob("*/asset.json")]
+    n = 0
+    for crudo in sorted(TRABAJOS.glob("*/piezas/*_meshy.glb")):
+        id_, pid = crudo.parent.parent.name, crudo.name[:-len("_meshy.glb")]
+        d = leer(id_)
+        if not d or d.get("estado") in ("evaluando", "planificando", "construyendo") or not (crudo.parent / f"{pid}.glb").exists():
+            continue
+        marca = huella(crudo)
+        if ((d.get("en_biblioteca") or {}).get(pid) or {}).get("huella") == marca:
+            continue
+        plan = d.get("plan") or {}
+        p = next((x for x in plan.get("piezas", []) if x["id"] == pid), None)
+        if not p and (carpeta(id_) / "plan_construido.json").exists():
+            construido = json.loads((carpeta(id_) / "plan_construido.json").read_text(encoding="utf-8"))
+            p = next((x for x in construido.get("piezas", []) if x["id"] == pid), None)
+        p = p or {"id": pid, "nombre": pid.replace("_", " ").capitalize(), "tipo": "organica"}
+        legado = next((a for a in existentes if a.get("tipo") == "pieza_meshy" and (a.get("origen") or {}).get("trabajo") == id_
+                       and not (a.get("origen") or {}).get("pieza") and a.get("nombre") == p.get("nombre")), None)
+        if legado:
+            with CANDADO:
+                d = leer(id_)
+                d.setdefault("en_biblioteca", {})[pid] = {"id": legado["id"], "huella": marca}
+                escribir(d)
+            continue
+        if pieza_a_biblioteca(id_, p, plan, d.get("autor") or "", auto=True):
+            n += 1
+    return n
+
+
 def asset_desde_trabajo(b):
     t = leer(b.get("trabajo", ""))
     if not t or t.get("estado") != "listo":
@@ -376,14 +558,13 @@ def asset_desde_trabajo(b):
         sub = pz.subplan(t["plan"], p["id"])
         meshy_glb = trabajo / "piezas" / f"{(p.get('igual_a') or p['id'])}.glb"
         if p["metodo"] == "meshy" and meshy_glb.exists():
-            meta.update(id=nuevo_id("pieza"), tipo="pieza_meshy", nombre=nombre or p["nombre"], medidas=sub["medidas"],
-                        plan=sub, descripcion=p.get("descripcion", ""))
-            c = BIBLIOTECA / meta["id"]
-            c.mkdir(parents=True)
-            shutil.copy2(meshy_glb, c / "modelo.glb")
-            cerca = trabajo / "piezas" / f"{(p.get('igual_a') or p['id'])}_cerca.png"
-            if cerca.exists():
-                shutil.copy2(cerca, c / "cerca.png")
+            # la de Meshy, una vez por modelo: si ya se guardó sola, se devuelve esa (con el nombre que se le dé ahora)
+            a = pieza_a_biblioteca(t["id"], p, t["plan"], meta["autor"], nombre=nombre, categoria=meta["categoria"],
+                                   miniatura=b.get("miniatura"))
+            if nombre and a.get("nombre") != nombre:
+                a["nombre"] = nombre
+                guardar_asset(a)
+            return a
         else:
             meta.update(id=nuevo_id("pieza"), tipo="pieza_blender", nombre=nombre or p["nombre"], medidas=sub["medidas"], plan=sub)
             c = BIBLIOTECA / meta["id"]
@@ -411,6 +592,7 @@ def asset_importado(b):
     (c / "modelo.glb").write_bytes(datos)
     poner_miniatura(c, b.get("miniatura"))
     guardar_asset(meta)
+    miniatura_en_segundo_plano(c)
     return meta
 
 
@@ -441,6 +623,117 @@ def convertir_suelto(b):
         glb.write_bytes(datos)
         informe = hacer_usdz(glb, usdz, nombre, animar=bool(b.get("animar")))
         return informe | {"usdz": base64.b64encode(usdz.read_bytes()).decode()}
+
+
+# ---------------- desde una foto (demo-aureo) ----------------
+def demo(ruta, binario=False):
+    """Un pedido firmado a demo-aureo (la misma clave y la misma firma que usa Jarvis con él)."""
+    ts = str(int(time.time()))
+    firma = hmac.new(clave(), f"{ts}\n".encode(), hashlib.sha256).hexdigest()
+    pedido = urllib.request.Request(DEMO + ruta, headers={"X-Aureo-Timestamp": ts, "X-Aureo-Signature": f"sha256={firma}"})
+    with urllib.request.urlopen(pedido, timeout=120) as r:
+        datos = r.read()
+    return datos if binario else json.loads(datos)
+
+
+def desde_foto(b):
+    """Un mueble hecho «desde una foto» (Meshy hace el mueble entero, en demo-aureo) como trabajo terminado de aquí: la foto,
+    la imagen limpia que se aprobó, el GLB y su USDZ, con un plan de una sola pieza de Meshy. Así sale en «Mis muebles»
+    como los otros, con sus referencias, y reconstruirlo reutiliza el modelo sin volver a pagarlo. Una vez por trabajo de
+    demo-aureo: si ya se importó, devuelve el que hay."""
+    slug = str(b.get("slug") or "")
+    if not re.match(r"^[A-Za-z0-9._-]{6,160}$", slug):
+        raise ValueError("Falta el trabajo de origen.")
+    with CANDADO:
+        for f in TRABAJOS.glob("*/estado.json"):
+            d = json.loads(f.read_text(encoding="utf-8"))
+            if (d.get("origen") or {}).get("demo_aureo") == slug:
+                return d
+    snap = demo(f"/v1/jobs/{slug}")
+    if snap.get("estado") != "done":
+        raise ValueError("Ese mueble todavía no está terminado.")
+    glb = demo(f"/files/{slug}/model.glb", binario=True)
+    if glb[:4] != b"glTF":
+        raise ValueError("El modelo de ese mueble no es un GLB.")
+    real = snap.get("medidas_reales") or {}
+    medidas = {"ancho": float(real.get("ancho") or 0), "fondo": float(real.get("largo") or 0), "alto": float(real.get("alto") or 0)}
+    m = (snap.get("entregables") or {}).get("medidas_medidas") or {}
+    medido = {k: round(float(m.get(o) or 0) * 100, 1) for k, o in (("ancho", "ancho"), ("fondo", "largo"), ("alto", "alto"))}
+    nombre = str(b.get("nombre") or slug)[:80]
+    categoria = str(snap.get("categoria") or "otro")[:40]
+    pieza = {"id": "mueble", "nombre": "Mueble completo (Meshy)", "tipo": "organica", "metodo": "meshy", "x": 0, "y": 0, "z": 0,
+             "ancho": medidas["ancho"], "fondo": medidas["fondo"], "alto": medidas["alto"], "material": "", "animar": False,
+             "bisagra": "ninguna", "padre": "", "requiere": "", "espesor": 0, "forma": "caja", "igual_a": "",
+             "descripcion": "El mueble entero, modelado por Meshy desde la foto.", "prompt_imagen": "", "detalle": "alto",
+             "cantidad": 0, "codigo": ""}
+    plan = {"nombre": nombre, "categoria": categoria, "colocacion": snap.get("colocacion") or "piso",
+            "resumen": "Hecho entero con Meshy desde una foto: la forma, las telas y los cojines salen del modelo.",
+            "medidas": medidas, "materiales": [], "piezas": [pieza], "supuestos": [], "modo": "meshy", "animaciones": False,
+            "detalle": "alto", "ficha": None, "medicion": None}
+    id_ = nuevo_id("t")
+    c = carpeta(id_)
+    (c / "resultado").mkdir(parents=True)
+    (c / "piezas").mkdir()
+    # el modelo de Meshy tal cual, como pieza ya modelada: reconstruir lo reutiliza sin volver a pagar
+    (c / "piezas" / "mueble_meshy.glb").write_bytes(glb)
+    try:                               # la imagen limpia aprobada es el primer plano con que Meshy hizo el mueble
+        (c / "piezas" / "mueble_cerca.png").write_bytes(demo(f"/files/{slug}/front.png", binario=True))
+    except Exception:
+        pass                           # sin la imagen igual queda el mueble
+    for origen, destino in (("original.jpg", "foto.jpg"), ("input.png", "foto.png")):
+        f = DEMO_TRABAJOS / slug / origen
+        if f.is_file():
+            shutil.copy2(f, c / destino)
+            break
+    d = {"id": id_, "nombre": nombre, "autor": str(b.get("autor") or "")[:80], "creado": ahora(), "estado": "construyendo",
+         "progreso": [{"t": ahora(), "texto": "Trayendo el mueble de Meshy y dejando una versión liviana para el visor…"}],
+         "costo_usd": round(float(snap.get("costo_usd") or 0) + 0.65, 4), "plan": plan, "error": None,
+         "ficha": None, "estimado": None,
+         "entrada": {"medidas": medidas, "modo": "meshy", "animaciones": False, "detalle": "alto", "prompt": "",
+                     "tiene_grifo": False, "alto_extra": 0, "categoria": categoria, "base_asset": ""},
+         "resultado": {"piezas": [], "meshy": ["mueble"], "medidas": {"pedido_cm": medidas, "medido_cm": medido}},
+         "origen": {"demo_aureo": slug, "creditos": snap.get("creditos_gastados") or 0}}
+    escribir(d)
+    threading.Thread(target=terminar_desde_foto, args=(id_,), daemon=True).start()
+    return d
+
+
+def aligerar(entrada: Path, salida: Path, tris=100_000):
+    """El modelo liviano para el visor, la realidad aumentada y el USDZ (aligerar.py). -> lo que hizo."""
+    with CONVERSIONES:
+        r = blender(entrada, salida, "--tris", tris, timeout=600, script=ALIGERAR)
+    linea = next((x for x in (r.stdout + r.stderr).splitlines() if x.startswith("[aligerar] {")), "")
+    if r.returncode != 0 or not linea or not salida.exists():
+        raise RuntimeError("no se pudo aligerar: " + next((x for x in reversed((r.stdout + r.stderr).splitlines()) if x.strip()), "sin detalle")[:300])
+    return json.loads(linea[11:])
+
+
+def terminar_desde_foto(id_):
+    """Lo lento de traer un mueble de Meshy, fuera del pedido: la versión liviana (si no se puede, va el modelo tal
+    cual) y después su USDZ."""
+    c = carpeta(id_)
+    crudo, modelo = c / "piezas" / "mueble_meshy.glb", c / "resultado" / "modelo.glb"
+    liviano = None
+    try:
+        liviano = aligerar(crudo, modelo)
+    except Exception as e:
+        print(f"[{id_}] {e}", flush=True)
+        shutil.copy2(crudo, modelo)
+    shutil.copy2(modelo, c / "piezas" / "mueble.glb")
+    d = leer(id_)
+    cambiar(id_, estado="listo", progreso=[], resultado=(d.get("resultado") or {}) | ({"liviano": liviano} if liviano else {}))
+    usdz_de_trabajo(id_)
+
+
+def usdz_de_trabajo(id_):
+    salida = carpeta(id_) / "resultado"
+    if (salida / "modelo.usdz").exists():
+        return
+    try:
+        informe = hacer_usdz(salida / "modelo.glb", salida / "modelo.usdz", (leer(id_) or {}).get("nombre") or "Mueble")
+        cambiar(id_, resultado=(leer(id_).get("resultado") or {}) | {"usdz": informe["bytes"]})
+    except Exception as e:
+        print(f"[{id_}] USDZ: {e}", flush=True)
 
 
 # ---------------- HTTP ----------------
@@ -554,6 +847,8 @@ class Manejador(BaseHTTPRequestHandler):
             return self._json(200, lista)
         if not resto and metodo == "POST":
             return self._json(201, con_archivos(crear_trabajo(b)))
+        if resto == ["desde-foto"] and metodo == "POST":
+            return self._json(201, con_archivos(desde_foto(b)))
         id_ = resto[0]
         if not ID.match(id_) or not leer(id_):
             return self._json(404, {"error": "Ese trabajo no existe."})
@@ -613,7 +908,8 @@ class Manejador(BaseHTTPRequestHandler):
             plan = pl.normalizar(b.get("plan") or {}, (b.get("plan") or {}).get("medidas"), d["entrada"]["modo"])
             for k in ("modo", "animaciones", "detalle"):
                 plan[k] = d["plan"].get(k) if d.get("plan") else d["entrada"].get(k)
-            nuevo = cambiar(id_, plan=plan, estado="plan_listo" if d["estado"] != "listo" else "listo", estimado=pl.costo_estimado(plan))
+            nuevo = cambiar(id_, plan=plan, estado="plan_listo" if d["estado"] != "listo" else "listo",
+                            estimado=pl.costo_estimado(plan, modeladas(id_)))
             return self._json(200, con_archivos(nuevo))
         if accion == "replanificar":
             if ocupado:
@@ -711,6 +1007,10 @@ def reconciliar():
     """Lo que quedó a medias por un reinicio se marca como fallido (con el plan intacto, se puede volver a construir)."""
     for f in TRABAJOS.glob("*/estado.json"):
         d = json.loads(f.read_text(encoding="utf-8"))
+        if d.get("estado") == "construyendo" and (d.get("origen") or {}).get("demo_aureo"):
+            # un mueble de Meshy que se estaba aligerando: se termina de nuevo (ya está pagado y descargado)
+            threading.Thread(target=terminar_desde_foto, args=(d["id"],), daemon=True).start()
+            continue
         if d.get("estado") in ("evaluando", "planificando", "construyendo"):
             d["estado"] = "plan_listo" if d["estado"] == "construyendo" and d.get("plan") else ("ficha_lista" if d.get("ficha") else "fallo")
             d["error"] = "El servicio se reinició a mitad de camino. Vuelve a intentarlo (lo ya pagado a Meshy se reutiliza)."
@@ -726,6 +1026,21 @@ def main():
     TRABAJOS.mkdir(parents=True, exist_ok=True)
     BIBLIOTECA.mkdir(parents=True, exist_ok=True)
     reconciliar()
+    try:
+        n = importar_piezas_hechas()
+        if n:
+            print(f"biblioteca: {n} pieza(s) de Meshy ya hechas entraron a la biblioteca", flush=True)
+    except Exception:            # la biblioteca no impide que el servicio parta
+        traceback.print_exc()
+
+    def completar_miniaturas():
+        try:
+            n = miniaturas_que_faltan()
+            if n:
+                print(f"biblioteca: {n} miniatura(s) hechas con Blender", flush=True)
+        except Exception:
+            traceback.print_exc()
+    threading.Thread(target=completar_miniaturas, daemon=True).start()
     puerto = int(os.environ.get("PORT", "8100"))
     print(f"aureo-gen en 0.0.0.0:{puerto} · blender {BLENDER} ({'sí' if Path(BLENDER).exists() else 'NO'})", flush=True)
     ThreadingHTTPServer(("0.0.0.0", puerto), Manejador).serve_forever()

@@ -49,6 +49,7 @@ MESHY_BASE = os.environ.get("MESHY_BASE_URL", "https://api.meshy.ai").rstrip("/"
 MESHY_AI_MODEL = os.environ.get("MESHY_AI_MODEL", "meshy-6")
 MESHY_TEXTURE_RES = os.environ.get("MESHY_TEXTURE_RES", "2k")             # 2k | 4k | 8k
 MESHY_POLYCOUNT = int(os.environ.get("MESHY_POLYCOUNT", "30000"))
+MESHY_GEOMETRY_RES = os.environ.get("MESHY_GEOMETRY_RES", "standard")      # standard | 2k | 4k (Meshy 7.1)
 MESHY_TIMEOUT_S = int(os.environ.get("MESHY_TIMEOUT_S", "1800"))
 
 # ---- Blender (paso 4, opcional: verificación independiente + USDZ + previews) ----

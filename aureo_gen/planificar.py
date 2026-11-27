@@ -16,7 +16,7 @@ from pathlib import Path
 from generator import analizar, config, image_prep, net, prompts, proporcion
 from generator_muebles import categorias, vision
 
-from . import fichas, seguro
+from . import color_foto, fichas, frentes, lavaplatos, seguro, telas
 
 EJEMPLOS = Path(__file__).resolve().parent / "ejemplos"
 
@@ -24,7 +24,9 @@ TIPOS = ["carcasa", "panel", "cubierta", "puerta", "cajon", "repisa", "rejilla",
          "cubeta", "llave", "cojin", "organica", "codigo"]
 FORMAS = ["", "refrigerador", "verdulero", "barra", "barra_puntas", "pomo", "perfil", "cilindro", "conica", "cuadrada", "vidrio", "cuello_cisne", "cojin", "caja"]
 TIPOS_MAT = ["madera", "melamina", "laca", "metal", "cromo", "vidrio", "piedra", "plastico", "tela", "cuero", "espejo"]
-TEXTURAS = ["ninguna", "madera", "granito", "marmol"]
+TEXTURAS = ["ninguna", "madera", "granito", "marmol", "ratan"]
+# las tramas de tela de la biblioteca (decisión 042); "" en lo que no es tela
+TEJIDOS = [""] + telas.ids()
 MESHY_POLY = {"bajo": 6000, "medio": 15000, "alto": 40000}
 
 ESQUEMA = {
@@ -38,9 +40,10 @@ ESQUEMA = {
         "medidas": {"type": "object", "additionalProperties": False, "required": ["ancho", "fondo", "alto"],
                     "properties": {"ancho": {"type": "number"}, "fondo": {"type": "number"}, "alto": {"type": "number"}}},
         "materiales": {"type": "array", "items": {
-            "type": "object", "additionalProperties": False, "required": ["id", "nombre", "tipo", "color", "textura"],
+            "type": "object", "additionalProperties": False, "required": ["id", "nombre", "tipo", "color", "textura", "tejido"],
             "properties": {"id": {"type": "string"}, "nombre": {"type": "string"}, "tipo": {"type": "string", "enum": TIPOS_MAT},
-                           "color": {"type": "string"}, "textura": {"type": "string", "enum": TEXTURAS}}}},
+                           "color": {"type": "string"}, "textura": {"type": "string", "enum": TEXTURAS},
+                           "tejido": {"type": "string", "enum": TEJIDOS}}}},
         "piezas": {"type": "array", "items": {
             "type": "object", "additionalProperties": False,
             "required": ["id", "nombre", "tipo", "metodo", "x", "y", "z", "ancho", "fondo", "alto", "material", "animar",
@@ -113,7 +116,9 @@ CÓMO SE ARMA UN MUEBLE DE PANELES (closet, cómoda, mueble de cocina, velador, 
 - Tiradores de barra con puntas negras (como los de la foto de ejemplo): forma "barra_puntas".
 - Cubeta de lavaplatos: "cubeta" (abierta arriba), una sola pieza con "cantidad" = número de cubetas (se arman lado a lado
   bajo un borde de acero, con desagüe y cañería hacia el muro): su borde arriba a ras de la cubierta y su profundidad real (15 a 20 cm),
-  hundida en la carcasa; la cubierta se calará sola donde esté la cubeta. Llave o grifo: "llave", apoyada sobre la cubierta.
+  hundida en la carcasa; la cubierta se calará sola donde esté la cubeta. Llave o grifo: "llave", con la BASE sobre la
+  cubierta DETRÁS de la cubeta (entre el borde de atrás de la cubeta y el de la cubierta), nunca sobre la taza, y la
+  salida hacia el frente, sobre la taza: su caja va de la salida (adelante) a la base (atrás), con el largo hacia el frente.
 - Tapizados (sofá, sillón, cama): "cojin" para asientos, respaldos y brazos, sobre una base de "panel" o "pata".
 
 BLENDER O MESHY (campo "metodo")
@@ -153,7 +158,12 @@ return c.unir('celosia', ls)"
 {recetas}
 MATERIALES
 - Pocos materiales (2 a 6), con el color real de la foto en hex (#rrggbb) y textura madera, granito o marmol cuando
-  corresponda. Interiores claros si no se ven.
+  corresponda; ratan para la rejilla de ratán, mimbre o esterilla (se arma calada). Interiores claros si no se ven.
+- Un panel de otro material en una puerta o cajón (ratán, tela, vidrio): un "panel" con "padre" = esa puerta o cajón, del
+  tamaño de la abertura que deja su marco; se arma rebajado en el marco, a la vista.
+- Pomos: de 2 a 3,5 cm de diámetro, dentro de su puerta, a unos 2 a 4 cm del borde del lado que abre.
+- Telas (tipo "tela"): en "tejido", el que más se parezca a la foto o a la ficha: {tejidos}. El color es el de la tela;
+  la trama, el relieve y el brillo los pone el constructor. En los demás materiales, "tejido" va vacío ("").
 
 OTROS CAMPOS
 - id: corto, en minúsculas, sin espacios, único (puerta_izq, cajon_1, manilla_1…). nombre: en español, para la persona.
@@ -315,7 +325,8 @@ def planificar(medidas, modo="hibrido", animaciones=True, detalle="medio", promp
         imagenes = "- No hay foto: diseña el mueble según las indicaciones y la ficha, con proporciones creíbles."
     medicion = None
     if foto and tipo in TIPOS_MEDIDOS and (carpeta / "frontal.png").exists():
-        medicion = medir_frente(carpeta / "frontal.png", medidas, log)
+        pista = "\n".join(x for x in (fichas.como_texto(ficha) if ficha else "", f"Indicaciones: {prompt}" if prompt else "") if x)
+        medicion = medir_frente(carpeta / "frontal.png", medidas, log, pista[:2500])
     planes, recetas = ejemplos_para(tipo, de_biblioteca)
     texto_ej = ("EJEMPLOS RESUELTOS de este tipo de mueble (planes que quedaron bien; imita su estructura, su nivel de "
                 "detalle y sus convenciones, NO sus medidas ni sus colores):\n" + "\n".join(_compacto(p) for p in planes)) if planes else ""
@@ -330,7 +341,8 @@ def planificar(medidas, modo="hibrido", animaciones=True, detalle="medio", promp
         animaciones="sí, puertas, cajones y repisas que se sacan" if animaciones else "no",
         detalle=detalle, prompt=prompt or "(ninguna)", imagenes=imagenes, lista=", ".join(categorias.lista()),
         ficha=(fichas.como_texto(ficha) or "(sin ficha)") + ("\n\n" + texto_medicion(medicion) if medicion else ""),
-        ejemplos=texto_ej, recetas=texto_rec)
+        ejemplos=texto_ej, recetas=texto_rec,
+        tejidos="; ".join(f'"{i}" ({t.get("parecido") or t["nombre"]})' for i, t in telas.catalogo().items()) or "(ninguno)")
     contenido.append({"type": "input_text", "text": texto})
     if foto:
         contenido.append({"type": "input_image", "image_url": analizar._data_uri(info["entrada"])})
@@ -350,9 +362,14 @@ def planificar(medidas, modo="hibrido", animaciones=True, detalle="medio", promp
     plan["modo"], plan["animaciones"], plan["detalle"] = modo, bool(animaciones), detalle
     plan["ficha"] = ficha or None
     plan["medicion"] = medicion
+    plan.setdefault("supuestos", []).extend(frentes.patas_medidas(plan, medicion))
     plan.setdefault("supuestos", []).extend(aplicar_medicion(plan, medicion))
     plan.setdefault("supuestos", []).extend(resolver_choques(plan, medicion))
     plan.setdefault("supuestos", []).extend(ordenar_repisas(plan["piezas"], ficha, medido=bool(medicion)))
+    plan.setdefault("supuestos", []).extend(frentes.ajustar(plan, medicion))
+    if foto and (carpeta / "frontal.png").exists() and not (tiene_grifo and not alto_extra):
+        # el color de cada material que se ve de frente, tomado de la imagen limpia (la IA escribe hex aproximados)
+        plan["supuestos"].extend(color_foto.muestrear(plan, carpeta / "frontal.png", medidas["alto"] + (alto_extra or 0)))
     # la categoría la decide el plan (la visión fue la pista); lo que no está en la tabla de Aureo queda «otro»
     cat = str(plan.get("categoria") or "").strip().lower()
     plan["categoria"] = cat if cat in categorias.CATEGORIAS else perfil["categoria"]
@@ -385,8 +402,12 @@ def normalizar(plan, medidas=None, modo=None):
         color = str(mt.get("color") or "#cccccc")
         if not (len(color) == 7 and color.startswith("#")):
             color = "#cccccc"
-        mats.append({"id": i, "nombre": str(mt.get("nombre") or i)[:40], "tipo": mt.get("tipo") if mt.get("tipo") in TIPOS_MAT else "melamina",
-                     "color": color, "textura": mt.get("textura") if mt.get("textura") in TEXTURAS else "ninguna"})
+        tipo = mt.get("tipo") if mt.get("tipo") in TIPOS_MAT else "melamina"
+        # el tejido solo en las telas; una tela sin tejido conocido (o de un plan de antes de la decisión 042) va con el de
+        # por defecto
+        tejido = ((mt.get("tejido") if mt.get("tejido") in TEJIDOS[1:] else telas.POR_DEFECTO) if tipo == "tela" else "")
+        mats.append({"id": i, "nombre": str(mt.get("nombre") or i)[:40], "tipo": tipo,
+                     "color": color, "textura": mt.get("textura") if mt.get("textura") in TEXTURAS else "ninguna", "tejido": tejido})
     plan["materiales"] = mats
     ids_mat = {x["id"] for x in mats}
     piezas, ids = [], set()
@@ -426,6 +447,8 @@ def normalizar(plan, medidas=None, modo=None):
             q["tipo"] = "panel"
         if p.get("asset"):
             q["asset"] = str(p["asset"])[:40]
+        if p.get("rehacer") and q["metodo"] == "meshy" and not q.get("asset"):
+            q["rehacer"] = True      # la persona pidió otra versión de Meshy aunque ya esté modelada en el trabajo
         piezas.append(q)
     for q in piezas:
         for k in ("padre", "requiere", "igual_a"):
@@ -451,9 +474,13 @@ def normalizar(plan, medidas=None, modo=None):
         piezas = [x for x in piezas if x not in sueltos]
     for cambio in bisagra_por_manilla(piezas):
         plan.setdefault("supuestos", []).append(cambio)
+    # la llave sobre la cubierta, detrás de la cubeta, mirando al frente (también al guardar un plan corregido)
+    plan.setdefault("supuestos", []).extend(lavaplatos.acomodar_llaves(piezas))
     plan["piezas"] = piezas
     if plan.get("medicion") or any(x["tipo"] == "cajon" for x in piezas):     # también al guardar un plan corregido
         plan.setdefault("supuestos", []).extend(resolver_choques(plan, plan.get("medicion")))
+    # cubierta, paneles rebajados, manillas y ratán (sin la medición: un plan corregido no vuelve a lo medido)
+    plan.setdefault("supuestos", []).extend(frentes.ajustar(plan))
     plan["supuestos"] = [str(s)[:300] for s in (plan.get("supuestos") or [])][:16]
     plan["nombre"] = str(plan.get("nombre") or "Mueble")[:80]
     plan["resumen"] = str(plan.get("resumen") or "")[:600]
@@ -526,39 +553,77 @@ def ordenar_repisas(piezas, ficha, medido=False):
 # al contar nichos por nivel. Por eso, para los muebles de paneles, primero se MIDE el frente en la imagen limpia nivel
 # por nivel, con una pregunta corta y concreta, y el código convierte eso a centímetros y corrige el plan.
 TIPOS_MEDIDOS = ("librero", "closet", "comoda", "otro", "escritorio")
-CONTENIDOS = ["abierto", "puertas", "cajones", "fijo", "zocalo", "otro"]
+# Desde el 26-11-2026 (prueba de catálogo 3D, el arrimo Octavio de FORM) también se pregunta si el cuerpo va por COLUMNAS
+# de alto completo (puerta | nicho | puerta): por pisos de lado a lado no se puede describir y salía «puertas arriba,
+# nichos abajo». Y las patas van aparte del cuerpo: si son patas a la vista o un zócalo, su alto y si suben como postes.
+CONTENIDOS = ["abierto", "puertas", "cajones", "fijo", "zocalo", "patas", "otro"]
+_NIVEL = {"type": "object", "additionalProperties": False, "required": ["alto", "contenido", "divisiones", "cantidad"],
+          "properties": {"alto": {"type": "number"}, "contenido": {"type": "string", "enum": CONTENIDOS},
+                         "divisiones": {"type": "array", "items": {"type": "number"}}, "cantidad": {"type": "integer"}}}
+_PISO = {"type": "object", "additionalProperties": False, "required": ["alto", "contenido", "cantidad"],
+         "properties": {"alto": {"type": "number"}, "contenido": {"type": "string", "enum": ["abierto", "puertas", "cajones", "fijo"]},
+                        "cantidad": {"type": "integer"}}}
+_COLUMNA = {"type": "object", "additionalProperties": False, "required": ["ancho", "pisos"],
+            "properties": {"ancho": {"type": "number"}, "pisos": {"type": "array", "items": _PISO}}}
 ESQUEMA_FRENTE = {
-    "type": "object", "additionalProperties": False, "required": ["niveles", "lateral"],
+    "type": "object", "additionalProperties": False, "required": ["patas", "organizacion", "niveles", "columnas", "lateral"],
     "properties": {
+        "patas": {"type": "object", "additionalProperties": False, "required": ["tipo", "alto", "postes"],
+                  "properties": {"tipo": {"type": "string", "enum": ["patas", "zocalo", "ninguno"]}, "alto": {"type": "number"},
+                                 "postes": {"type": "boolean"}}},
+        "organizacion": {"type": "string", "enum": ["niveles", "columnas"]},
+        "niveles": {"type": "array", "items": _NIVEL},
+        "columnas": {"type": "array", "items": _COLUMNA},
         "lateral": {"type": "number"},
-        "niveles": {"type": "array", "items": {
-            "type": "object", "additionalProperties": False, "required": ["alto", "contenido", "divisiones", "cantidad"],
-            "properties": {"alto": {"type": "number"}, "contenido": {"type": "string", "enum": CONTENIDOS},
-                           "divisiones": {"type": "array", "items": {"type": "number"}}, "cantidad": {"type": "integer"}}}},
     },
 }
 INSTRUCCION_FRENTE = """Esta es la vista frontal limpia de un mueble ({ancho} cm de ancho x {alto} cm de alto), con su proporción real.
-Mide su FRENTE por niveles horizontales, de ARRIBA hacia ABAJO, como se ve la imagen (el primer nivel es el de más arriba).
-Un nivel es una franja de lado a lado entre dos tableros horizontales (repisas, techo, piso) o un bloque de puertas o de
-cajones. Para cada nivel:
-- "alto": su alto como fracción del alto TOTAL del mueble (todos los niveles suman 1, incluidos zócalo y techo).
-- "contenido": abierto (nichos o repisa abierta), puertas, cajones, fijo (un frente o panel ciego), zocalo.
+Mide su FRENTE. Primero lo de ABAJO del cuerpo, en "patas":
+- "tipo": patas (patas a la vista: entre ellas se ve el fondo), zocalo (una franja cerrada abajo) o ninguno (el cuerpo
+  llega al piso).
+- "alto": desde el piso hasta la parte de ABAJO del cuerpo, como fracción del alto TOTAL (0 si es ninguno). Míde con
+  cuidado en la imagen: unas patas largas y delgadas suelen ser un cuarto o un tercio del alto.
+- "postes": true si las patas siguen hacia arriba como postes en las esquinas del cuerpo, al ras del frente, hasta la
+  cubierta (un mueble de marco: los costados del frente son esos postes); false si el cuerpo se apoya sobre las patas.
+Después, cómo se ORGANIZA el cuerpo ("organizacion"):
+- "niveles": el cuerpo se divide en franjas horizontales de lado a lado (cajones arriba y puertas abajo; repisas que
+  cruzan todo el ancho).
+- "columnas": el cuerpo se divide en columnas de ALTO COMPLETO, cada una con lo suyo, separadas por divisiones verticales
+  que van del piso al techo del cuerpo (puerta | nicho abierto con repisas | puerta). Si una puerta ocupa todo el alto
+  del cuerpo y a su lado hay un nicho con repisas, es "columnas".
+Con "niveles", en "niveles" van las franjas del CUERPO (sin las patas ni el zócalo), de ARRIBA hacia ABAJO como se ve la
+imagen (el primer nivel es el de más arriba), y "columnas" va vacío. Un nivel es una franja de lado a lado entre dos
+tableros horizontales (repisas, techo, piso) o un bloque de puertas o de cajones. Para cada nivel:
+- "alto": su alto como fracción del alto TOTAL del mueble.
+- "contenido": abierto (nichos o repisa abierta), puertas, cajones, fijo (la cubierta o un frente o panel ciego).
 - "divisiones": las divisiones VERTICALES que hay DENTRO de ese nivel, como fracción del ancho total desde el borde
   izquierdo (0) al derecho (1), sin contar los costados exteriores. Un nivel con 3 nichos tiene 2 divisiones; uno con 2
   nichos, 1; uno sin divisiones, []. Cuenta los nichos de CADA nivel por separado, mirando con cuidado: muchos muebles
   alternan (2, 3, 2, 3) y cada nivel tiene sus propias divisiones en otras posiciones.
 - "cantidad": puertas o cajones de ese nivel (0 si es abierto).
+Con "columnas", en "columnas" van de IZQUIERDA a DERECHA y "niveles" va vacío. Para cada columna:
+- "ancho": fracción del ancho total (todas suman 1, incluidos los costados).
+- "pisos": lo que tiene esa columna de ARRIBA hacia ABAJO, separado por sus tableros horizontales: cada piso con "alto"
+  (fracción del alto de la columna; los pisos de una columna suman 1), "contenido" (abierto, puertas, cajones o fijo) y
+  "cantidad" (puertas o cajones lado a lado en ese piso; 0 si es abierto). Una puerta de alto completo es un solo piso de
+  puertas; un nicho con una repisa al medio son dos pisos abiertos; un nicho arriba y dos cajones abajo, uno sobre otro,
+  son tres pisos (abierto, cajones 1, cajones 1). Las puertas lisas sin manilla (push) también son puertas: un panel de
+  madera de alto completo al lado de un nicho abierto suele ser una puerta.
 "lateral": el grosor de los costados como fracción del ancho total.
-Revisa al final: la suma de "alto" es 1 y el número de nichos de cada nivel es el que se ve."""
+Revisa al final: las patas y el cuerpo suman el alto total; y lo que se ve (cuántos nichos, puertas y repisas) es lo que
+anotaste."""
 
 
-def medir_frente(frontal: Path, medidas, log=print):
-    """Los niveles del frente medidos en la imagen limpia, ya convertidos a cm con z desde el piso. None si falla."""
+def medir_frente(frontal: Path, medidas, log=print, pista=""):
+    """Los niveles del frente medidos en la imagen limpia, ya convertidos a cm con z desde el piso. None si falla.
+    pista: lo que ya se sabe del mueble (la ficha confirmada, lo que escribió la persona), para entender lo que se ve."""
     log("La IA está midiendo el frente nivel por nivel (alturas y divisiones)…")
     clave = config.exigir(config.OPENAI_API_KEY, "OPENAI_API_KEY")
     cuerpo = {"model": config.var("AUREO_MODELO_PLAN", "gpt-5.4"),
               "input": [{"role": "user", "content": [
-                  {"type": "input_text", "text": INSTRUCCION_FRENTE.format(ancho=medidas["ancho"], alto=medidas["alto"])},
+                  {"type": "input_text", "text": INSTRUCCION_FRENTE.format(ancho=medidas["ancho"], alto=medidas["alto"])
+                   + (f"\n\nLo que ya se sabe de este mueble (úsalo para entender lo que ves; las medidas salen de la "
+                      f"imagen):\n{pista}" if pista else "")},
                   {"type": "input_image", "image_url": analizar._data_uri(frontal)}]}],
               "text": {"format": {"type": "json_schema", "name": "frente", "schema": ESQUEMA_FRENTE, "strict": True}}}
     try:
@@ -567,29 +632,94 @@ def medir_frente(frontal: Path, medidas, log=print):
     except Exception as e:
         log(f"No se pudo medir el frente ({e}); se planifica sin la medición.")
         return None
-    niveles = [n for n in d.get("niveles") or [] if _num(n.get("alto")) > 0]
-    total = sum(_num(n["alto"]) for n in niveles)
-    if not niveles or total <= 0:
-        return None
+    return convertir_frente(d, medidas)
+
+
+def convertir_frente(d, medidas):
+    """La respuesta de la medición (fracciones) en cm con z desde el piso. None si no sirve."""
     A, H = medidas["ancho"], medidas["alto"]
+    crudos = [n for n in d.get("niveles") or [] if _num(n.get("alto")) > 0]
+    pt = d.get("patas") or {}
+    tipo_p = pt.get("tipo") if pt.get("tipo") in ("patas", "zocalo") else "ninguno"
+    frac_p = min(max(_num(pt.get("alto")), 0.0), 0.6) if tipo_p != "ninguno" else 0.0
+    zocalos = [n for n in crudos if n.get("contenido") in ("zocalo", "patas")]
+    cuerpo = [n for n in crudos if n not in zocalos]
+    if tipo_p == "ninguno" and zocalos:       # la medición vieja: el zócalo como último nivel
+        tipo_p = "zocalo"
+        frac_p = sum(_num(n["alto"]) for n in zocalos) / max(1e-6, sum(_num(n["alto"]) for n in crudos))
+    zb = round(H * frac_p, 1) if frac_p * H >= 1 else 0.0
+    if not zb:
+        tipo_p = "ninguno"
+    patas = {"tipo": tipo_p, "alto_cm": zb, "postes": bool(pt.get("postes")) and tipo_p == "patas"}
+    lateral = round(_num(d.get("lateral")) * A, 1)
+    cols = [c for c in d.get("columnas") or [] if _num(c.get("ancho")) > 0]
+    if d.get("organizacion") == "columnas" and len(cols) >= 2:
+        total = sum(_num(c["ancho"]) for c in cols)
+        x, salida = 0.0, []
+        for i, c in enumerate(cols):
+            w = A * _num(c["ancho"]) / total
+            pisos = [p for p in c.get("pisos") or [] if _num(p.get("alto")) > 0][:8]
+            if not pisos:
+                pisos = [{"alto": 1, "contenido": "fijo", "cantidad": 0}]
+            suma = sum(_num(p["alto"]) for p in pisos)
+            f, niveles = 1.0, []
+            for p in pisos:                                  # de arriba hacia abajo; f = fracción del cuerpo desde abajo
+                alto = _num(p["alto"]) / suma
+                contenido = p.get("contenido") if p.get("contenido") in ("abierto", "puertas", "cajones", "fijo") else "fijo"
+                niveles.append({"f0": round(max(0.0, f - alto), 4), "f1": round(f, 4), "contenido": contenido,
+                                "cantidad": int(min(max(_num(p.get("cantidad")), 0), 8)) if contenido != "abierto" else 0,
+                                "z0": round(zb + (H - zb) * max(0.0, f - alto), 1), "z1": round(zb + (H - zb) * f, 1)})
+                f -= alto
+            niveles[-1]["f0"], niveles[-1]["z0"] = 0.0, zb
+            salida.append({"columna": i + 1, "x0": round(x, 1), "x1": round(x + w, 1) if i < len(cols) - 1 else A,
+                           "niveles": niveles})
+            x += w
+        return {"organizacion": "columnas", "columnas": salida, "niveles": [], "patas": patas, "lateral_cm": lateral}
+    total = sum(_num(n["alto"]) for n in cuerpo)
+    if not cuerpo or total <= 0:
+        return None
     z = H
     salida = []
-    for i, n in enumerate(niveles):          # de arriba hacia abajo → z desde el piso
-        alto = H * _num(n["alto"]) / total
+    for i, n in enumerate(cuerpo):          # de arriba hacia abajo → z desde el piso
+        alto = (H - zb) * _num(n["alto"]) / total
         z1, z0 = z, z - alto
         divs = sorted(round(min(max(_num(f), 0.02), 0.98) * A, 1) for f in (n.get("divisiones") or []))
         salida.append({"nivel": i + 1, "z0": round(max(0, z0), 1), "z1": round(z1, 1), "contenido": n.get("contenido") or "otro",
                        "divisiones_x": divs, "nichos": len(divs) + 1 if n.get("contenido") == "abierto" else 0,
                        "cantidad": int(n.get("cantidad") or 0)})
         z = z0
-    return {"niveles": salida, "lateral_cm": round(_num(d.get("lateral")) * A, 1)}
+    if zb:
+        salida.append({"nivel": len(salida) + 1, "z0": 0.0, "z1": zb, "contenido": "zocalo" if tipo_p == "zocalo" else "patas",
+                       "divisiones_x": [], "nichos": 0, "cantidad": 0})
+    return {"organizacion": "niveles", "niveles": salida, "columnas": [], "patas": patas, "lateral_cm": lateral}
 
 
 def texto_medicion(m):
     if not m:
         return ""
-    lineas = ["MEDICIÓN DEL FRENTE (calculada sobre la imagen limpia; MANDA: usa estas alturas y divisiones tal cual).",
-              "Niveles de ARRIBA hacia ABAJO, con z en cm desde el piso:"]
+    lineas = ["MEDICIÓN DEL FRENTE (calculada sobre la imagen limpia; MANDA: usa estas alturas y divisiones tal cual)."]
+    pt = m.get("patas") or {}
+    zb = pt.get("alto_cm") or 0
+    if pt.get("tipo") == "patas":
+        lineas.append(f"- Patas a la vista de {zb:g} cm: las patas van de z 0 a {zb:g} y el cuerpo parte en z = {zb:g} (sin zócalo).")
+    elif pt.get("tipo") == "zocalo":
+        lineas.append(f"- Zócalo cerrado de {zb:g} cm: el cuerpo parte en z = {zb:g}.")
+    else:
+        lineas.append("- Sin patas ni zócalo: el cuerpo llega al piso.")
+    if pt.get("postes"):
+        lineas.append("- Es un mueble de MARCO: las patas son postes cuadrados en las cuatro esquinas, al ras del frente, desde el "
+                      "piso hasta la cubierta; puertas y cajones van ENTRE los postes.")
+    if m.get("organizacion") == "columnas":
+        lineas.append(f"- El cuerpo (z {zb:g} hasta la cubierta) va por COLUMNAS de alto completo, de izquierda a derecha:")
+        for c in m["columnas"]:
+            pisos = "; ".join(f"z {n['z0']:g} a {n['z1']:g}: {n['contenido']}" + (f" ({n['cantidad']})" if n["cantidad"] else "")
+                              for n in c["niveles"])
+            lineas.append(f"  - Columna {c['columna']}: x {c['x0']:g} a {c['x1']:g} cm, de arriba hacia abajo: {pisos}.")
+        lineas.append("Entre columnas va una división vertical de alto completo (del piso al techo del cuerpo). NO pongas "
+                      "tableros horizontales que crucen de una columna a otra (salvo el piso y el techo del cuerpo): cada "
+                      "columna lleva sus propios tableros entre sus pisos, y las puertas y cajones cubren su piso.")
+        return "\n".join(lineas)
+    lineas.append("Niveles de ARRIBA hacia ABAJO, con z en cm desde el piso:")
     for n in m["niveles"]:
         extra = (f", {n['nichos']} nichos, divisiones verticales en x = {', '.join(f'{x:g}' for x in n['divisiones_x'])} cm"
                  if n["contenido"] == "abierto" and n["divisiones_x"] else ", sin divisiones" if n["contenido"] == "abierto" else
@@ -601,8 +731,9 @@ def texto_medicion(m):
 
 def aplicar_medicion(plan, m):
     """La medición manda sobre lo que la IA haya puesto: los tableros horizontales entre niveles van a esas alturas y cada
-    nivel abierto lleva exactamente sus divisiones medidas. Devuelve qué se corrigió."""
-    if not m:
+    nivel abierto lleva exactamente sus divisiones medidas. Devuelve qué se corrigió. Un frente por columnas lo corrige
+    frentes.columnas (aquí no hay niveles de lado a lado que imponer)."""
+    if not m or m.get("organizacion") == "columnas" or not m.get("niveles"):
         return []
     piezas = plan["piezas"]
     avisos = []
@@ -706,7 +837,9 @@ def resolver_choques(plan, m=None):
     return avisos
 
 
-def costo_estimado(plan):
-    """Lo que costaría construir: una imagen + una tarea de Meshy por pieza única de Meshy."""
-    unicas = [p for p in plan["piezas"] if p["metodo"] == "meshy" and not p.get("igual_a") and not p.get("asset")]
+def costo_estimado(plan, modeladas=()):
+    """Lo que costaría construir: una imagen + una tarea de Meshy por pieza única de Meshy. Las que ya están modeladas en
+    el trabajo (modeladas: sus ids) se reutilizan sin costo, salvo que la pieza pida rehacerse."""
+    unicas = [p for p in plan["piezas"] if p["metodo"] == "meshy" and not p.get("igual_a") and not p.get("asset")
+              and (p["id"] not in modeladas or p.get("rehacer"))]
     return {"piezas_meshy": len(unicas), "usd": round(len(unicas) * (config.costo_imagen() + 0.65), 2)}

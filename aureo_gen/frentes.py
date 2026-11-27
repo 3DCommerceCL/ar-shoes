@@ -1,0 +1,497 @@
+"""
+Ajustes del frente que el plan de la IA no deja bien y que se corrigen con reglas (Iga, 26-11-2026, prueba de catálogo 3D
+con productos de Klik, Amoble y FORM). Trabaja sobre el plan en cm, con el sistema de planificar: origen en la esquina
+frontal-izquierda-piso, x a la derecha, y hacia atrás (el frente en y = 0), z hacia arriba. Cada función devuelve los
+cambios hechos, para «supuestos».
+
+  - patas_medidas: las patas miden lo que se midió en la imagen, y el cuerpo parte sobre ellas (el arrimo Octavio de FORM
+    quedó con patas de 5 cm en vez de 17).
+  - columnas: un frente que va por columnas de alto completo (puerta | nicho | puerta) no se puede describir por pisos de
+    lado a lado; la medición por pisos lo partía en «puertas arriba, nichos abajo».
+  - cubierta: una cubierta de más de 4,5 cm es la cubierta más el riel de debajo: queda de 3 cm y el resto es riel.
+  - postes: en un mueble de marco (el buffet Argés de Amoble) las patas suben como postes hasta la cubierta, al ras del
+    frente, y puertas y cajones van entre ellos.
+  - insertos: un panel de otro material en una puerta o cajón (ratán, tela, vidrio) quedaba enterrado dentro del frente;
+    ahora la puerta es un marco y el panel va rebajado en su abertura, a la vista.
+  - manillas: un pomo mide 2 a 3,5 cm y queda dentro de su puerta, con margen del borde (los del Argés medían 5 cm y se
+    chocaban al centro).
+  - texturas_por_nombre: un material que se llama ratán, rejilla, mimbre o esterilla se arma como trama calada.
+"""
+RATAN = ("ratan", "ratán", "rattan", "rejilla", "mimbre", "esterilla", "caña", "cana ")
+MANILLAS = ("pomo", "perilla", "manilla", "tirador", "jalador", "asa")
+
+
+def _n(v, defecto=0.0):
+    try:
+        return float(v)
+    except (TypeError, ValueError):
+        return defecto
+
+
+def _cara(p):
+    return p["x"], p["x"] + p["ancho"], p["z"], p["z"] + p["alto"]
+
+
+def _grosor_frente(p):
+    """El grosor de la cara de un frente: una puerta entera; de un cajón, solo su frente (como t_cajon)."""
+    return p["fondo"] if p["tipo"] == "puerta" else min(2.0, p["fondo"] / 3)
+
+
+def _quitar(piezas, ids):
+    """Quita esas piezas y lo que cuelga de ellas (tiradores, insertos), y limpia lo que las requería."""
+    ids = set(ids)
+    while True:
+        hijos = {p["id"] for p in piezas if p.get("padre") in ids and p["id"] not in ids}
+        if not hijos:
+            break
+        ids |= hijos
+    piezas[:] = [p for p in piezas if p["id"] not in ids]
+    for p in piezas:
+        if p.get("requiere") in ids:
+            p["requiere"] = ""
+    return ids
+
+
+def _id_libre(piezas, base):
+    ids = {p["id"] for p in piezas}
+    i, nuevo = 1, base
+    while nuevo in ids:
+        i += 1
+        nuevo = f"{base}_{i}"
+    return nuevo
+
+
+def _pieza(piezas, base, nombre, tipo, x, y, z, ancho, fondo, alto, material, **extra):
+    p = {"id": _id_libre(piezas, base), "nombre": nombre, "tipo": tipo, "metodo": "blender", "x": round(x, 2), "y": round(y, 2),
+         "z": round(z, 2), "ancho": round(ancho, 2), "fondo": round(fondo, 2), "alto": round(alto, 2), "material": material,
+         "animar": False, "bisagra": "ninguna", "padre": "", "requiere": "", "espesor": 0, "forma": "", "igual_a": "",
+         "descripcion": "", "prompt_imagen": "", "detalle": "medio", "cantidad": 0, "codigo": ""}
+    p.update(extra)
+    piezas.append(p)
+    return p
+
+
+def _techo(piezas, H):
+    """Donde termina el cuerpo por arriba: la parte de abajo de la cubierta (o el alto, si no hay)."""
+    tapas = [p for p in piezas if p["tipo"] == "cubierta" and p["z"] + p["alto"] >= H - 2]
+    return min(p["z"] for p in tapas) if tapas else H
+
+
+# ---------------- patas ----------------
+def patas_medidas(plan, m):
+    """Las patas a la vista miden lo medido en la imagen y el cuerpo se reparte entre ellas y el alto: todo lo que va en el
+    cuerpo pasa de [patas del plan, alto] a [patas medidas, alto] (se conserva su orden y proporción), y lo que va bajo el
+    cuerpo (una base metálica) sube con él. Va ANTES de aplicar_medicion, que después pone los tableros en sus alturas."""
+    pt = (m or {}).get("patas") or {}
+    zb = _n(pt.get("alto_cm"))
+    if pt.get("tipo") != "patas" or zb < 3:
+        return []
+    piezas, H = plan["piezas"], plan["medidas"]["alto"]
+    patas = [p for p in piezas if p["tipo"] == "pata" and p["z"] < 1]
+    if not patas:
+        return []
+    hp = max(p["alto"] for p in patas)
+    if abs(hp - zb) < 1.5 or hp >= H - 5 or zb >= H - 5:
+        return []
+    k = (H - zb) / (H - hp)
+    for p in piezas:
+        if p in patas:
+            p["alto"] = round(zb, 2)
+            continue
+        z0, z1 = p["z"], p["z"] + p["alto"]
+        if z0 >= hp - 0.6:
+            if p["alto"] <= 3 or (p["tipo"] in ("tirador", "organica", "cilindro") and p.get("padre")) or p["tipo"] == "cilindro":
+                c = zb + ((z0 + z1) / 2 - hp) * k            # lo chico (tableros, manillas) conserva su tamaño
+                n0 = c - p["alto"] / 2
+                if n0 + p["alto"] > H and z1 <= H + 0.1:
+                    n0 = H - p["alto"]
+                p["z"] = round(max(0.0, n0), 2)
+            else:
+                n0, n1 = zb + (z0 - hp) * k, zb + (z1 - hp) * k
+                p["z"], p["alto"] = round(max(0.0, n0), 2), round(max(0.2, n1 - n0), 2)
+        elif z1 <= hp + 0.6:
+            p["z"] = round(z0 + (zb - hp), 2)
+    return [f"Las patas miden {zb:g} cm (medido en la imagen; el plan decía {hp:g}): el cuerpo parte sobre ellas."]
+
+
+# ---------------- frente por columnas ----------------
+def columnas(plan, m):
+    """El cuerpo va por columnas de alto completo, de izquierda a derecha: una división vertical entre columnas del piso al
+    techo del cuerpo, ningún tablero que cruce de una columna a otra, cada puerta cubre su columna entera y cada columna
+    abierta lleva las repisas que se vieron."""
+    if not m or m.get("organizacion") != "columnas" or len(m.get("columnas") or []) < 2:
+        return []
+    piezas, med = plan["piezas"], plan["medidas"]
+    A, F, H = med["ancho"], med["fondo"], med["alto"]
+    cols = m["columnas"]
+    pt = m.get("patas") or {}
+    zb = _n(pt.get("alto_cm")) if pt.get("tipo") in ("patas", "zocalo") else 0.0
+    techo = _techo(piezas, H)
+    avisos = []
+    tableros = [h for h in piezas if h["tipo"] in ("repisa", "panel") and h["alto"] <= 3 and h["ancho"] >= 8]
+    piso = next((h for h in tableros if h["ancho"] >= A * 0.6 and abs(h["z"] + h["alto"] / 2 - (zb + 0.9)) < 3), None)
+    z_in0 = (piso["z"] + piso["alto"]) if piso else zb
+    ref = piso or (tableros[0] if tableros else None)
+    y_in = ref["y"] if ref else 1.8
+    f_in = ref["fondo"] if ref else max(5.0, F - 3.6)
+    mat = (ref or {}).get("material") or ((plan.get("materiales") or [{}])[0].get("id") or "")
+    bordes = [c["x1"] for c in cols[:-1]]
+
+    # 1. lo horizontal que cruza de una columna a otra (salvo el piso y el techo del cuerpo) no va
+    cruzan = [h["id"] for h in tableros if h is not piso and z_in0 + 3 < h["z"] + h["alto"] / 2 < techo - 3
+              and any(h["x"] + 3 < b < h["x"] + h["ancho"] - 3 for b in bordes)]
+    for i in _quitar(piezas, cruzan):
+        avisos.append(f"Se quitó «{i}»: cruzaba de una columna a otra.")
+
+    # 2. una división de alto completo en cada borde entre columnas (las que la IA puso en otro lugar no van)
+    verticales = [v for v in piezas if v["tipo"] == "panel" and v["ancho"] <= 3 and v["alto"] > 8 and v["y"] < F / 2
+                  and 3 < v["x"] < A - 3 and v["z"] + v["alto"] > z_in0 + 4]
+    usadas, cambio = set(), False
+    for b in bordes:
+        cerca = [v for v in verticales if abs(v["x"] + v["ancho"] / 2 - b) < 6 and v["id"] not in usadas]
+        if cerca:
+            v = min(cerca, key=lambda q: abs(q["x"] + q["ancho"] / 2 - b))
+            nuevo = (round(b - v["ancho"] / 2, 2), round(z_in0, 2), round(techo - z_in0, 2))
+            cambio |= any(abs(a - b2) > 0.05 for a, b2 in zip((v["x"], v["z"], v["alto"]), nuevo))
+            v["x"], v["z"], v["alto"] = nuevo
+        else:
+            v = _pieza(piezas, "division_columna", f"División entre columnas (x = {b:g} cm)", "panel",
+                       b - 0.9, y_in, z_in0, 1.8, f_in, techo - z_in0, mat)
+            cambio = True
+        usadas.add(v["id"])
+    sobran = [v["id"] for v in verticales if v["id"] not in usadas]
+    for i in _quitar(piezas, sobran):
+        avisos.append(f"Se quitó «{i}»: no calzaba con las columnas medidas.")
+    if cambio or sobran:
+        avisos.append(f"Frente por columnas: {len(cols)} columnas de alto completo, con divisiones en x = "
+                      + ", ".join(f"{b:g}" for b in bordes) + " cm.")
+
+    # 3. cada columna, con sus propios pisos de arriba a abajo (puerta de alto completo; o nicho, cajón y cajón): un tablero
+    # entre piso y piso, las puertas y cajones de cada piso cubriéndolo, y nada que se abra en un piso abierto
+    for i, c in enumerate(cols):
+        avisos += _columna(piezas, plan, c, i, len(cols), zb, z_in0, techo, y_in, f_in, mat)
+    return avisos
+
+
+def _reubicar(piezas, q, x, z, ancho, alto):
+    """Mueve un frente a su caja nueva y lo que cuelga de él (manillas, insertos) en la misma proporción."""
+    ox, oz, oa, oh = q["x"], q["z"], q["ancho"], q["alto"]
+    for h in [h for h in piezas if h.get("padre") == q["id"]]:
+        if h.get("inserto") or h["tipo"] in ("panel", "vidrio", "codigo"):
+            h["x"] = round(x + (h["x"] - ox) * ancho / max(oa, 0.1), 2)
+            h["z"] = round(z + (h["z"] - oz) * alto / max(oh, 0.1), 2)
+            h["ancho"] = round(h["ancho"] * ancho / max(oa, 0.1), 2)
+            h["alto"] = round(h["alto"] * alto / max(oh, 0.1), 2)
+        else:
+            cx = x + (h["x"] + h["ancho"] / 2 - ox) * ancho / max(oa, 0.1)
+            cz = z + (h["z"] + h["alto"] / 2 - oz) * alto / max(oh, 0.1)
+            h["x"], h["z"] = round(cx - h["ancho"] / 2, 2), round(cz - h["alto"] / 2, 2)
+    q["x"], q["z"], q["ancho"], q["alto"] = round(x, 2), round(z, 2), round(ancho, 2), round(alto, 2)
+
+
+def _columna(piezas, plan, c, i, ncols, zb, z_in0, techo, y_in, f_in, mat):
+    avisos = []
+    F = plan["medidas"]["fondo"]
+    lat0 = 1.8 if i == 0 else 0.9
+    lat1 = 1.8 if i == ncols - 1 else 0.9
+    xi0, xi1 = c["x0"] + lat0, c["x1"] - lat1                       # el interior de la columna
+    xf0, xf1 = c["x0"] + (0.15 if i > 0 else 0), c["x1"] - (0.15 if i < ncols - 1 else 0)    # el frente
+    subs = c.get("niveles") or []
+    if not subs:
+        return avisos
+
+    def Z(f):
+        return zb + (techo - zb) * f
+
+    def en_columna(p):
+        return c["x0"] <= p["x"] + p["ancho"] / 2 <= c["x1"]
+
+    # tableros: uno en cada límite entre pisos de la columna (el más cercano se lleva ahí)
+    tableros = [h for h in piezas if h["tipo"] in ("repisa", "panel") and h["alto"] <= 3 and h["ancho"] >= 5 and en_columna(h)
+                and h["ancho"] <= c["x1"] - c["x0"] + 4 and z_in0 + 2 < h["z"] + h["alto"] / 2 < techo - 2 and h["y"] < F / 2]
+    usados, cambios = set(), 0
+    for s in subs[:-1]:                                                 # el límite de abajo de cada piso, salvo el último
+        zf = Z(s["f0"])
+        cerca = [h for h in tableros if h["id"] not in usados and abs(h["z"] + h["alto"] / 2 - zf) < 8]
+        if cerca:
+            h = min(cerca, key=lambda q: abs(q["z"] + q["alto"] / 2 - zf))
+            nuevo = (round(xi0, 2), round(xi1 - xi0, 2), round(zf - h["alto"] / 2, 2))
+            cambios += any(abs(a - b) > 0.05 for a, b in zip((h["x"], h["ancho"], h["z"]), nuevo))
+            h["x"], h["ancho"], h["z"] = nuevo
+            h["animar"], h["requiere"] = False, ""
+        else:
+            h = _pieza(piezas, f"tablero_col{i + 1}", f"Tablero de la columna {i + 1}", "repisa", xi0, y_in, zf - 0.9,
+                       xi1 - xi0, f_in, 1.8, mat)
+            cambios += 1
+        usados.add(h["id"])
+    # lo demás: en un piso abierto sobra (se vería); detrás de puertas o cajones es interior y queda en su columna
+    sobran = []
+    for h in [h for h in tableros if h["id"] not in usados]:
+        zc = h["z"] + h["alto"] / 2
+        s = next((s for s in subs if Z(s["f0"]) <= zc <= Z(s["f1"])), None)
+        if s and s["contenido"] == "abierto":
+            sobran.append(h["id"])
+        elif abs(h["x"] - xi0 - 0.2) > 0.05 or abs(h["ancho"] - (xi1 - xi0 - 0.4)) > 0.05:
+            h["x"], h["ancho"] = round(xi0 + 0.2, 2), round(xi1 - xi0 - 0.4, 2)
+            cambios += 1
+    _quitar(piezas, sobran)
+    # frentes: cada piso de puertas o cajones, cubierto por los suyos lado a lado
+    for k, s in enumerate(subs):
+        lo = Z(s["f0"]) + (0.15 if k < len(subs) - 1 else 0)
+        hi = Z(s["f1"]) - (0.15 if k > 0 else 0)
+        aca = [q for q in piezas if q["tipo"] in ("puerta", "cajon") and q["y"] < 3 and en_columna(q)
+               and Z(s["f0"]) - 0.5 <= q["z"] + q["alto"] / 2 <= Z(s["f1"]) + 0.5]
+        if s["contenido"] == "abierto":
+            if aca:
+                _quitar(piezas, [q["id"] for q in aca])
+                avisos.append(f"Columna {i + 1}: el piso abierto no lleva puerta ni cajón.")
+            continue
+        if s["contenido"] not in ("puertas", "cajones"):
+            continue
+        tipo = "puerta" if s["contenido"] == "puertas" else "cajon"
+        otros = [q["id"] for q in aca if q["tipo"] != tipo]
+        mios = sorted([q for q in aca if q["tipo"] == tipo], key=lambda q: q["x"])
+        _quitar(piezas, otros)
+        n = max(1, int(s.get("cantidad") or len(mios) or 1))
+        if len(mios) > n:
+            _quitar(piezas, [q["id"] for q in mios[n:]])
+            mios = mios[:n]
+        modelo = mios[0] if mios else next((q for q in piezas if q["tipo"] == tipo), None)
+        while len(mios) < n:
+            mios.append(_pieza(piezas, f"{tipo}_col{i + 1}", f"{'Puerta' if tipo == 'puerta' else 'Cajón'} de la columna {i + 1}",
+                               tipo, xf0, 0, lo, 10, (modelo or {}).get("fondo", 1.8 if tipo == "puerta" else max(10.0, F - 4)),
+                               10, (modelo or {}).get("material", mat), animar=bool((modelo or {}).get("animar", True))))
+            cambios += 1
+        paso = (xf1 - xf0) / n
+        for j, q in enumerate(mios):
+            x = xf0 + paso * j + (0.15 if j else 0)
+            ancho = paso - (0.15 if j else 0) - (0.15 if j < n - 1 else 0)
+            if any(abs(a - b) > 0.05 for a, b in zip((q["x"], q["z"], q["ancho"], q["alto"]), (x, lo, ancho, hi - lo))):
+                _reubicar(piezas, q, x, lo, ancho, hi - lo)
+                cambios += 1
+            if tipo == "puerta" and q.get("animar"):
+                q["bisagra"] = ("derecha" if i == ncols - 1 else "izquierda") if n == 1 else ("izquierda" if j < n / 2 else "derecha")
+        if tipo == "puerta":     # lo que se saca detrás de estas puertas las necesita abiertas
+            for r in [r for r in piezas if r["tipo"] in ("repisa", "rejilla") and r.get("animar") and en_columna(r)
+                      and lo <= r["z"] <= hi]:
+                r["requiere"] = mios[0]["id"]
+    if cambios:
+        resumen = " + ".join(f"{s['contenido']}{' ×' + str(s['cantidad']) if s.get('cantidad', 0) > 1 else ''}" for s in subs)
+        avisos.append(f"Columna {i + 1} (x {c['x0']:g} a {c['x1']:g} cm): {resumen}, como se midió.")
+    return avisos
+
+
+# ---------------- cubierta ----------------
+def cubierta(piezas, H, maximo=4.5, queda=3.0):
+    avisos = []
+    for c in [p for p in piezas if p["tipo"] == "cubierta" and not p.get("forma")]:
+        arriba = c["z"] + c["alto"]
+        if c["alto"] <= maximo or arriba < H - 2:
+            continue
+        viejo, nuevo = c["z"], arriba - queda
+        c["z"], c["alto"] = round(nuevo, 2), queda
+        # lo vertical que llegaba hasta la cubierta sube hasta ella
+        for p in piezas:
+            if p is not c and p["tipo"] in ("panel", "carcasa", "pata") and p["alto"] > 8 and abs(p["z"] + p["alto"] - viejo) < 1.5:
+                p["alto"] = round(nuevo - p["z"], 2)
+        # el frente entre el cuerpo y la cubierta: un riel (los rieles finos que la IA puso ahí no van)
+        finos = [p["id"] for p in piezas if p["tipo"] == "panel" and p["y"] < 2 and p["fondo"] <= 3 and not p.get("padre")
+                 and p["z"] >= viejo - 1 and p["z"] + p["alto"] <= nuevo + 1]
+        _quitar(piezas, finos)
+        if nuevo - viejo >= 1:
+            _pieza(piezas, "riel_cubierta", "Riel bajo la cubierta", "panel", c["x"], 0, viejo, c["ancho"], 1.8,
+                   nuevo - viejo, c["material"])
+        avisos.append(f"La cubierta medía {arriba - viejo:g} cm de grueso: queda de {queda:g} cm con un riel de "
+                      f"{nuevo - viejo:.1f} cm debajo.")
+    return avisos
+
+
+# ---------------- piezas que se superponen ----------------
+FIJAS = ("panel", "pata", "carcasa", "cubierta", "repisa")
+
+
+def _dentro(a, b, tol=0.05):
+    return all(b[k] - tol <= a[k] and a[k] + a[d] <= b[k] + b[d] + tol for k, d in (("x", "ancho"), ("y", "fondo"), ("z", "alto")))
+
+
+def superpuestas(piezas):
+    """Dos piezas en el mismo lugar se ven mal: con caras en el mismo plano, Cycles las pinta negras y el visor las hace
+    parpadear (el poste trasero del Argés iba dentro del delantero, que la IA hizo de todo el fondo; el costado del arrimo
+    se metía en la cubierta). Una pieza fija tapada entera por otra no va, y lo vertical termina bajo la cubierta."""
+    avisos = []
+    con_hijos = {p.get("padre") for p in piezas} | {p.get("requiere") for p in piezas}
+    fijas = [p for p in piezas if p["tipo"] in FIJAS and not p.get("animar") and not p.get("padre") and not p.get("codigo")]
+    # una carcasa es hueca: lo que va adentro (divisiones, repisas) no está tapado aunque su caja lo contenga (así se
+    # quitaron las divisiones del buffet Moscú el 27-11)
+    macizas = [b for b in fijas if b["tipo"] != "carcasa"]
+    tapadas = [a["id"] for a in fijas if a["id"] not in con_hijos and a["tipo"] != "carcasa"
+               and any(b is not a and _dentro(a, b) and (b["ancho"] * b["fondo"] * b["alto"] > a["ancho"] * a["fondo"] * a["alto"] or b["id"] < a["id"])
+                       for b in macizas)]
+    for i in _quitar(piezas, tapadas):
+        avisos.append(f"Se quitó «{i}»: quedaba dentro de otra pieza.")
+    for c in [p for p in piezas if p["tipo"] == "cubierta"]:
+        for p in piezas:
+            if p is c or p["tipo"] not in ("panel", "pata", "carcasa") or p.get("animar") or p["alto"] <= 8:
+                continue
+            arriba = p["z"] + p["alto"]
+            cruza = (min(p["x"] + p["ancho"], c["x"] + c["ancho"]) - max(p["x"], c["x"]) > 0.1
+                     and min(p["y"] + p["fondo"], c["y"] + c["fondo"]) - max(p["y"], c["y"]) > 0.1)
+            if cruza and p["z"] < c["z"] - 1 and arriba > c["z"] + 0.05:
+                p["alto"] = round(c["z"] - p["z"], 2)
+                avisos.append(f"«{p['nombre']}» termina bajo la cubierta (se metía en ella).")
+    return avisos
+
+
+# ---------------- mueble de marco ----------------
+def postes(piezas, m, A, H):
+    pt = (m or {}).get("patas") or {}
+    if not pt.get("postes"):
+        return []
+    patas = [p for p in piezas if p["tipo"] == "pata" and p["z"] < 1 and p.get("forma") in ("", "cuadrada")]
+    frente = [p for p in patas if p["y"] < 5]
+    izq = [p for p in frente if p["x"] + p["ancho"] / 2 < A / 2]
+    der = [p for p in frente if p["x"] + p["ancho"] / 2 >= A / 2]
+    if not izq or not der:
+        return []
+    techo = _techo(piezas, H)
+    subieron = sum(1 for p in patas if abs(p["alto"] - (techo - p["z"])) > 0.05)
+    for p in patas:
+        p["alto"], p["forma"] = round(techo - p["z"], 2), "cuadrada"
+    costados = 0
+    x_in0 = max(p["x"] + p["ancho"] for p in izq) + 0.15
+    x_in1 = min(p["x"] for p in der) - 0.15
+    # los costados van entre el poste de adelante y el de atrás (encima de ellos, con la cara afuera en el mismo plano,
+    # se ven negros en el render y parpadean en el visor)
+    atras = [p for p in patas if p not in frente]
+    for s in [q for q in piezas if q["tipo"] == "panel" and q["ancho"] <= 6 and q["alto"] > 20 and not q.get("padre")
+              and (q["x"] < x_in0 or q["x"] + q["ancho"] > x_in1)]:
+        lado = [p for p in patas if abs((p["x"] + p["ancho"] / 2) - (s["x"] + s["ancho"] / 2)) < 6]
+        y0 = max([s["y"]] + [p["y"] + p["fondo"] for p in lado if p in frente and p["fondo"] < s["fondo"]])
+        y1 = min([s["y"] + s["fondo"]] + [p["y"] for p in lado if p in atras and p["y"] > s["y"]])
+        if y1 - y0 > 2 and (y0 > s["y"] + 0.05 or y1 < s["y"] + s["fondo"] - 0.05):
+            s["y"], s["fondo"] = round(y0, 2), round(y1 - y0, 2)
+            costados += 1
+    # un lado sin costado (la IA puso solo los postes): se ve a través del mueble; va uno entre los postes, un poco adentro
+    tableros = [h for h in piezas if h["tipo"] in ("panel", "repisa") and h["alto"] <= 3 and h["ancho"] >= A * 0.6]
+    piso_z = min((h["z"] for h in tableros), default=None)
+    for lado in (izq, der):
+        p = lado[0]
+        tras = [q for q in atras if abs(q["x"] - p["x"]) < 6]
+        x0 = p["x"] + 0.4 if p in izq else p["x"] + p["ancho"] - 2.2
+        hay = any(q["tipo"] in ("panel", "carcasa") and q["ancho"] <= 6 and q["alto"] > 20 and abs(q["x"] + q["ancho"] / 2 - (x0 + 0.9)) < 4
+                  for q in piezas)
+        if hay or piso_z is None or not tras:
+            continue
+        y0, y1 = p["y"] + p["fondo"], tras[0]["y"]
+        if y1 - y0 > 5 and techo - piso_z > 10:
+            _pieza(piezas, "costado_" + ("izq" if p in izq else "der"), f"Costado {'izquierdo' if p in izq else 'derecho'}",
+                   "panel", x0, y0, piso_z, 1.8, y1 - y0, techo - piso_z, p["material"])
+            costados += 1
+    movidos = 0
+    for q in piezas:
+        es_frente = q["tipo"] in ("puerta", "cajon") or (q["tipo"] == "panel" and q["y"] < 2 and q["fondo"] <= 3 and not q.get("padre"))
+        if not es_frente or q["x"] + q["ancho"] <= x_in0 or q["x"] >= x_in1:
+            continue
+        a, b = max(q["x"], x_in0), min(q["x"] + q["ancho"], x_in1)
+        if b - a > 2 and (abs(a - q["x"]) > 0.05 or abs(b - q["x"] - q["ancho"]) > 0.05):
+            q["x"], q["ancho"] = round(a, 2), round(b - a, 2)
+            movidos += 1
+    if not (subieron or movidos or costados):
+        return []
+    return [f"Mueble de marco: las patas suben como postes hasta la cubierta; {movidos} frentes y {costados} costados "
+            "quedan entre ellos."]
+
+
+# ---------------- paneles rebajados ----------------
+def insertos(piezas):
+    avisos = []
+    frentes = {p["id"]: p for p in piezas if p["tipo"] in ("puerta", "cajon") and not p.get("forma")}
+    for q in piezas:
+        par = frentes.get(q.get("padre"))
+        if not par or q["tipo"] not in ("panel", "vidrio") or q.get("material") == par.get("material") or q["fondo"] > 3:
+            continue
+        px0, px1, pz0, pz1 = _cara(par)
+        x0, x1 = max(q["x"], px0 + 1.0), min(q["x"] + q["ancho"], px1 - 1.0)
+        z0, z1 = max(q["z"], pz0 + 1.0), min(q["z"] + q["alto"], pz1 - 1.0)
+        if x1 - x0 < 3 or z1 - z0 < 3:
+            continue
+        e = _grosor_frente(par)
+        nuevo = {"x": round(x0, 2), "ancho": round(x1 - x0, 2), "z": round(z0, 2), "alto": round(z1 - z0, 2),
+                 "y": round(par["y"] + min(0.5, e * 0.3), 2), "fondo": round(min(0.6, e * 0.35), 2)}
+        if not q.get("inserto"):
+            avisos.append(f"«{q['nombre']}» va rebajado en el marco de «{par['nombre']}», a la vista.")
+        q.update(nuevo)
+        q["inserto"] = True
+    return avisos
+
+
+# ---------------- manillas ----------------
+def manillas(piezas, pomo=3.0):
+    frentes = {p["id"]: p for p in piezas if p["tipo"] in ("puerta", "cajon")}
+    cambiadas = []
+    for q in piezas:
+        par = frentes.get(q.get("padre"))
+        if not par or q["tipo"] not in ("tirador", "organica"):
+            continue
+        nombre = (q["id"] + " " + q.get("nombre", "")).lower()
+        es_pomo = q.get("forma") == "pomo" or "pomo" in nombre or "perilla" in nombre
+        if q["tipo"] == "organica" and not any(w in nombre for w in MANILLAS):
+            continue
+        antes = (q["x"], q["z"], q["ancho"], q["alto"], q["y"], q["fondo"])
+        px0, px1, pz0, pz1 = _cara(par)
+        cx, cz = q["x"] + q["ancho"] / 2, q["z"] + q["alto"] / 2
+        if es_pomo:
+            d = min(q["ancho"], q["alto"])
+            d = d if 2.0 <= d <= 3.5 else pomo
+            q["ancho"] = q["alto"] = round(d, 2)
+            q["fondo"] = round(min(max(q["fondo"], 1.8), 3.0), 2)
+            mx = mz = d / 2 + 1.5
+        else:
+            q["ancho"] = round(min(q["ancho"], max(1.0, px1 - px0 - 2)), 2)
+            q["alto"] = round(min(q["alto"], max(1.0, pz1 - pz0 - 2)), 2)
+            mx, mz = q["ancho"] / 2 + 1.0, q["alto"] / 2 + 1.0
+        cx = min(max(cx, px0 + mx), px1 - mx) if px1 - px0 > 2 * mx else (px0 + px1) / 2
+        cz = min(max(cz, pz0 + mz), pz1 - mz) if pz1 - pz0 > 2 * mz else (pz0 + pz1) / 2
+        q["x"], q["z"] = round(cx - q["ancho"] / 2, 2), round(cz - q["alto"] / 2, 2)
+        if q["y"] + q["fondo"] > par["y"] + 0.3 or q["y"] + q["fondo"] < par["y"] - 0.3:
+            q["y"] = round(par["y"] - q["fondo"], 2)       # apoyada en la cara del frente
+        if any(abs(a - b) > 0.05 for a, b in zip(antes, (q["x"], q["z"], q["ancho"], q["alto"], q["y"], q["fondo"]))):
+            cambiadas.append(q["nombre"])
+    if not cambiadas:
+        return []
+    return [f"Manillas ajustadas a su tamaño y dentro de su puerta o cajón: {', '.join(cambiadas[:6])}"
+            + ("…" if len(cambiadas) > 6 else "") + "."]
+
+
+# ---------------- materiales ----------------
+TRANSPARENTE = ("transparente", "acrílico", "acrilico", "vidrio", "cristal", "policarbonato")
+
+
+def texturas_por_nombre(plan):
+    avisos = []
+    for mt in plan.get("materiales") or []:
+        nombre = f" {mt.get('nombre', '')} {mt.get('id', '')} ".lower().replace("_", " ")
+        # un material que se llama acrílico o transparente se ve a través (la IA lo deja «plástico», que es opaco: la
+        # puerta de la vitrina Klik tapaba las repisas)
+        if mt.get("tipo") not in ("vidrio", "espejo") and any(w in nombre for w in TRANSPARENTE) and "opaco" not in nombre:
+            mt["tipo"] = "vidrio"
+            avisos.append(f"«{mt.get('nombre')}» es transparente: se arma como vidrio.")
+        if mt.get("textura") != "ratan" and any(w in nombre for w in RATAN):
+            mt["textura"] = "ratan"
+            avisos.append(f"«{mt.get('nombre')}» se arma como trama de ratán calada.")
+    return avisos
+
+
+def ajustar(plan, m=None):
+    """Todo lo que va después de planificar (y al guardar un plan corregido, sin la medición: ahí no se rehace lo medido).
+    Se puede correr más de una vez: lo ya ajustado queda igual."""
+    piezas, med = plan["piezas"], plan["medidas"]
+    avisos = texturas_por_nombre(plan)
+    avisos += cubierta(piezas, med["alto"])
+    if m:
+        avisos += columnas(plan, m)
+        avisos += postes(piezas, m, med["ancho"], med["alto"])
+    avisos += superpuestas(piezas)
+    avisos += insertos(piezas)
+    avisos += manillas(piezas)
+    return avisos

@@ -1,0 +1,13 @@
+{
+ "id": "lino",
+ "nombre": "Lino",
+ "parecido": "liso de trama fina y mate; también algodón, lona y la tela lisa común de un sofá",
+ "fuente": "Poly Haven, rough_linen (CC0, https://polyhaven.com/a/rough_linen)",
+ "mm": [
+  270.7,
+  271.3
+ ],
+ "gris": 0.8,
+ "brillo": 0.45,
+ "brillo_aspereza": 0.55
+}

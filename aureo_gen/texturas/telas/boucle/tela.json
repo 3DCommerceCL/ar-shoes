@@ -1,0 +1,13 @@
+{
+ "id": "boucle",
+ "nombre": "Bouclé",
+ "parecido": "rizado, de bucles de lana, con relieve grueso; también teddy y borrego",
+ "fuente": "Poly Haven, curly_teddy_natural (CC0, https://polyhaven.com/a/curly_teddy_natural)",
+ "mm": [
+  335.8,
+  330.9
+ ],
+ "gris": 0.8,
+ "brillo": 0.6,
+ "brillo_aspereza": 0.6
+}

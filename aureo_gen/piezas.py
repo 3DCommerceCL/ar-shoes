@@ -156,5 +156,7 @@ def expandir_asset(p, asset, carpeta_asset: Path, carpeta_trabajo: Path, materia
     destino.parent.mkdir(parents=True, exist_ok=True)
     escalar_a(glb, p, destino)
     q = copy.deepcopy(p)
+    if q["tipo"] != "organica":
+        q["era"] = q["tipo"]      # una llave de la biblioteca sigue siendo llave (el constructor la asienta por su base)
     q["tipo"], q["metodo"], q["glb"] = "organica", "meshy", str(destino)
     return [q]

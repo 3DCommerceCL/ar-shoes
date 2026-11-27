@@ -5,7 +5,9 @@ script por producto. Generaliza lo que se hizo a mano con el refrigerador y el m
     blender -b --python aureo_gen/construir.py -- <plan.json> <salida_dir>
 
 El plan (lo arma planificar.py con IA y lo corrige la persona en Jarvis):
-  medidas {ancho, fondo, alto} en cm · materiales [{id, tipo, color, textura}] · piezas [...]
+  medidas {ancho, fondo, alto} en cm · materiales [{id, tipo, color, textura, tejido}] · piezas [...]
+Las telas (tipo «tela») las arma tapiz.py (decisión 042): trama de la biblioteca según «tejido», relieve, brillo de
+borde, sombras horneadas; y todo «cojin» sale blando, con ribete.
 Cada pieza es una caja en cm con origen en la esquina FRONTAL-IZQUIERDA-PISO del mueble: x hacia la derecha, y hacia atrás
 (el frente está en y = 0; tiradores y llaves pueden salir hacia y < 0), z hacia arriba. En Blender: X ancho, Y fondo (el
 frente mira a -Y), Z alto, metros, el mueble centrado en X e Y y apoyado en Z = 0 (la convención del generador).
@@ -28,7 +30,10 @@ from mathutils import Matrix, Vector
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 import blender_util as bu  # noqa: E402
+import lavaplatos as lv  # noqa: E402
 import seguro  # noqa: E402
+import texturas as tx  # noqa: E402
+import tapiz  # noqa: E402  (las telas: forma blanda, trama, brillo y sombras; decisión 042)
 
 argv = sys.argv[sys.argv.index("--") + 1:]
 PLAN = json.loads(Path(argv[0]).read_text(encoding="utf-8"))
@@ -66,6 +71,15 @@ def hex_rgb(h):
     return tuple(c / 12.92 if c <= 0.04045 else ((c + 0.055) / 1.055) ** 2.4 for c in srgb)
 
 
+def hex_srgb(h):
+    """El color tal cual (sRGB 0-1): es lo que va en una TEXTURA (una imagen de 8 bits guarda sRGB). Con el color en lineal
+    la madera salía más oscura y saturada, naranjo café (Iga, 26-11-2026)."""
+    h = (h or "#cccccc").lstrip("#")
+    if len(h) != 6:
+        h = "cccccc"
+    return tuple(int(h[i:i + 2], 16) / 255 for i in (0, 2, 4))
+
+
 # ---------------- materiales ----------------
 TEXTURAS = {}
 avisos = []
@@ -92,13 +106,21 @@ PARAMS = {  # tipo → (metal, aspereza, alfa)
     "tela": (0, 0.92, None), "cuero": (0, 0.5, None), "espejo": (1.0, 0.03, None),
 }
 MATS = {}
+TELAS = {}          # id del material de tela → material de Blender (decisión 042)
 for m in PLAN.get("materiales", []):
     tipo = m.get("tipo", "melamina")
     metal, asp, alfa = PARAMS.get(tipo, (0, 0.5, None))
     color = hex_rgb(m.get("color"))
     tex = m.get("textura", "ninguna")
-    if tex in ("madera", "granito", "marmol"):
-        MATS[m["id"]] = bu.material(m["id"], (1, 1, 1), metal, asp, imagen=textura(tex, color), alfa=alfa)
+    if tex == "ratan":
+        MATS[m["id"]] = tx.material_ratan(m["id"], hex_srgb(m.get("color")))
+    elif tipo == "tela":
+        MATS[m["id"]], usado = tapiz.material(m["id"], m.get("color"), m.get("tejido"))
+        TELAS[m["id"]] = MATS[m["id"]]
+        if usado and m.get("tejido") and usado["id"] != m.get("tejido"):
+            avisos.append(f"{m['id']}: no hay trama «{m.get('tejido')}», se usó «{usado['id']}»")
+    elif tex in ("madera", "granito", "marmol"):
+        MATS[m["id"]] = bu.material(m["id"], (1, 1, 1), metal, asp, imagen=textura(tex, hex_srgb(m.get("color"))), alfa=alfa)
     else:
         MATS[m["id"]] = bu.material(m["id"], color, metal, asp, alfa=alfa)
 GRIS = bu.material("por_defecto", (0.8, 0.8, 0.8), 0, 0.5)
@@ -119,11 +141,15 @@ def mat(p, defecto=None):
 
 def uv(p):
     m = next((x for x in PLAN.get("materiales", []) if x["id"] == p.get("material")), None)
-    return 1.0 if m and m.get("textura", "ninguna") != "ninguna" else None
+    if not m or m.get("textura", "ninguna") == "ninguna":
+        return None
+    return tx.ESCALA.get(m["textura"], 1.0)
 
 
 # ---------------- tipos de pieza ----------------
 def t_panel(p, bisel=0.0015):
+    if p.get("material") in TELAS:      # una base o un respaldo tapizado
+        return tapiz.panel_blando(p["id"], *rangos(p), mat(p))
     return bu.caja(p["id"], *rangos(p), mat(p), bisel, uv(p))
 
 
@@ -200,6 +226,27 @@ def t_puerta_refrigerador(p):
     return bu.unir(p["id"], partes)
 
 
+def _hueco(p):
+    """La abertura de un frente con panel rebajado (ratán, tela, vidrio: frentes.insertos): lo que cubren sus insertos."""
+    ins = [q for q in PLAN["piezas"] if q.get("padre") == p["id"] and q.get("inserto")]
+    if not ins:
+        return None
+    return (X(min(q["x"] for q in ins)), X(max(q["x"] + q["ancho"] for q in ins)),
+            Z(min(q["z"] for q in ins)), Z(max(q["z"] + q["alto"] for q in ins)))
+
+
+def _tablero(nombre, xr, yr, zr, m, bisel, escala, hueco):
+    """Un frente entero; con hueco, un marco de cuatro listones alrededor de la abertura donde va el panel rebajado."""
+    if not hueco:
+        return bu.caja(nombre, xr, yr, zr, m, bisel, escala)
+    (x0, x1), (z0, z1) = xr, zr
+    hx0, hx1, hz0, hz1 = max(hueco[0], x0 + 0.005), min(hueco[1], x1 - 0.005), max(hueco[2], z0 + 0.005), min(hueco[3], z1 - 0.005)
+    return bu.unir(nombre, [bu.caja(nombre + "_m1", (x0, hx0), yr, (z0, z1), m, bisel, escala),
+                            bu.caja(nombre + "_m2", (hx1, x1), yr, (z0, z1), m, bisel, escala),
+                            bu.caja(nombre + "_m3", (hx0, hx1), yr, (z0, hz0), m, bisel, escala),
+                            bu.caja(nombre + "_m4", (hx0, hx1), yr, (hz1, z1), m, bisel, escala)])
+
+
 def t_puerta(p):
     if p.get("forma") == "refrigerador":
         return t_puerta_refrigerador(p)
@@ -215,7 +262,7 @@ def t_puerta(p):
         partes.append(bu.caja(p["id"] + "_vidrio", (x0 + marco, x1 - marco), ((y0 + y1) / 2 - 0.002, (y0 + y1) / 2 + 0.002),
                               (z0 + marco, z1 - marco), vid))
         return bu.unir(p["id"], partes)
-    return bu.caja(p["id"], (x0, x1), (y0, y1), (z0, z1), mat(p), 0.0025, uv(p))
+    return _tablero(p["id"], (x0, x1), (y0, y1), (z0, z1), mat(p), 0.0025, uv(p), _hueco(p))
 
 
 def t_cajon_verdulero(p):
@@ -240,7 +287,7 @@ def t_cajon(p):
     zi0, zi1 = z0 + 0.02, max(z0 + 0.05, z1 - 0.03)
     yi1 = y1 - 0.005
     return bu.unir(p["id"], [
-        bu.caja(p["id"] + "_frente", (x0, x1), (y0, y0 + ef), (z0, z1), mat(p), 0.0025, uv(p)),
+        _tablero(p["id"] + "_frente", (x0, x1), (y0, y0 + ef), (z0, z1), mat(p), 0.0025, uv(p), _hueco(p)),
         bu.caja(p["id"] + "_piso", (xi0, xi1), (y0 + ef, yi1), (zi0, zi0 + e), INTERIOR),
         bu.caja(p["id"] + "_c1", (xi0, xi0 + e), (y0 + ef, yi1), (zi0, zi1), INTERIOR),
         bu.caja(p["id"] + "_c2", (xi1 - e, xi1), (y0 + ef, yi1), (zi0, zi1), INTERIOR),
@@ -422,13 +469,19 @@ def t_cubeta(p):
 
 
 def t_llave(p):
-    """Llave cuello de cisne en su caja (la del mueble de cocina): base atrás al centro, la salida hacia el frente."""
+    """Llave cuello de cisne (la del mueble de cocina): la base sobre la cubierta, detrás de la cubeta, y la salida hacia
+    el frente, sobre la taza (lavaplatos). Sin cubeta en el plan, la base va atrás al centro de su caja."""
     (x0, x1), (y0, y1), (z0, z1) = rangos(p)
     m = mat(p, CROMO)
     h = z1 - z0
-    lx, ly = (x0 + x1) / 2, y1 - min(0.03, (y1 - y0) * 0.15)
-    alcance = max(0.06, (y1 - y0) * 0.8)
-    r = max(0.008, min(0.02, (x1 - x0) / 4))
+    r = max(0.008, min(0.02, min(x1 - x0, y1 - y0) / 4))
+    base = lv.base_de_llave(PLAN["piezas"], p, r * 1.6 * 100)
+    if base:
+        lx, ly, z0 = X(base[0]), Y(base[1]), Z(base[2])
+        alcance = lv.alcance_de_llave(PLAN["piezas"], p, base[1], max(6.0, max(p["ancho"], p["fondo"]) * 0.8)) / 100
+    else:
+        lx, ly = (x0 + x1) / 2, y1 - min(0.03, (y1 - y0) * 0.15)
+        alcance = max(0.06, (y1 - y0) * 0.8)
     piezas = [bu.varilla("base", (lx, ly, z0), (lx, ly, z0 + h * 0.05), r * 1.6, m, 32),
               bu.varilla("cuerpo", (lx, ly, z0 + h * 0.05), (lx, ly, z0 + h * 0.55), r, m, 32)]
     cuello = [(lx, ly, z0 + h * 0.5), (lx, ly, z0 + h * 0.8), (lx, ly - alcance * 0.2, z0 + h * 0.96),
@@ -439,13 +492,8 @@ def t_llave(p):
 
 
 def t_cojin(p):
-    (x0, x1), (y0, y1), (z0, z1) = rangos(p)
-    o = bu.caja(p["id"], (x0, x1), (y0, y1), (z0, z1), mat(p))
-    b = o.modifiers.new("redondeo", "BEVEL")
-    b.width, b.segments, b.limit_method = min(x1 - x0, y1 - y0, z1 - z0) * 0.28, 5, "NONE"
-    bu.seleccionar([o])
-    bpy.ops.object.modifier_apply(modifier=b.name)
-    return o
+    """Cojín blando (decisión 042): cantos redondos, centro abombado, arrugas suaves y ribete en las costuras."""
+    return tapiz.cojin_blando(p["id"], *rangos(p), mat(p))
 
 
 MONTADAS = ("manilla", "tirador", "pomo", "perilla", "jalador", "asa")
@@ -506,8 +554,46 @@ def orientar_montada(raiz, nuevos, p):
     raiz.scale = (s, s, s)
 
 
+def _base_y_salida(pts):
+    """En una llave: el centro de su base (lo más bajo), su radio, la punta de la salida (lo más lejos de la base, de la
+    mitad para arriba: la palanca queda más abajo y más cerca) y su alto."""
+    z0 = min(q.z for q in pts)
+    h = max(q.z for q in pts) - z0
+    base = [q for q in pts if q.z < z0 + h * 0.06]
+    bx0, bx1 = min(q.x for q in base), max(q.x for q in base)
+    by0, by1 = min(q.y for q in base), max(q.y for q in base)
+    centro = Vector(((bx0 + bx1) / 2, (by0 + by1) / 2, z0))
+    arriba = [q for q in pts if q.z > z0 + h * 0.45] or pts
+    punta = max(arriba, key=lambda q: (q.x - centro.x) ** 2 + (q.y - centro.y) ** 2)
+    return centro, max(bx1 - bx0, by1 - by0) / 2, punta, h
+
+
+def asentar_llave(raiz, nuevos, p):
+    """La llave de Meshy en su lugar: la salida hacia el frente (−Y) y la BASE, no el centro de su caja, donde va la base de
+    una llave (lavaplatos.base_de_llave): sobre la cubierta, detrás de la cubeta. Antes se centraba la caja entera y, como
+    la salida es larga, la base quedaba en medio de la taza (Iga, 26-11-2026)."""
+    pts = _vertices(nuevos)
+    if not pts:
+        return raiz
+    centro, radio, punta, h = _base_y_salida(pts)
+    dx, dy = punta.x - centro.x, punta.y - centro.y
+    if math.hypot(dx, dy) > h * 0.15:      # tiene salida: se gira en torno a la vertical hasta que mire al frente
+        raiz.rotation_euler = (0, 0, -math.pi / 2 - math.atan2(dy, dx))
+        pts = _vertices(nuevos)
+        centro, radio, punta, h = _base_y_salida(pts)
+    destino = lv.base_de_llave(PLAN["piezas"], p, radio * 100)
+    if destino:
+        objetivo = Vector((X(destino[0]), Y(destino[1]), Z(destino[2])))
+    else:                                   # sin cubeta: atrás al centro de su caja, como la llave de Blender
+        (x0, x1), (y0, y1), (z0, z1) = rangos(p)
+        objetivo = Vector(((x0 + x1) / 2, y1 - radio, z0))
+    raiz.location = objetivo - centro
+    return raiz
+
+
 def importar_glb(p):
-    """Pieza de Meshy ya a escala exacta (base en 0, centrada): se asienta en el centro-abajo de su caja."""
+    """Pieza de Meshy ya a escala exacta (base en 0, centrada): se asienta en el centro-abajo de su caja. Una manilla se
+    orienta hacia su puerta y una llave se asienta por su base (asentar_llave)."""
     antes = set(bpy.data.objects)
     bpy.ops.import_scene.gltf(filepath=p["glb"])
     nuevos = [o for o in bpy.data.objects if o not in antes]
@@ -517,6 +603,8 @@ def importar_glb(p):
             bu.emparentar(o, raiz)
     if es_montada(p):
         orientar_montada(raiz, nuevos, p)
+    elif lv.es_llave(p):
+        return asentar_llave(raiz, nuevos, p)
     elif p.get("rotar"):      # la misma pieza de Meshy puesta de otro modo (una manilla vertical usada en horizontal)
         raiz.rotation_euler.y = math.radians(p["rotar"])
     bpy.context.view_layer.update()
@@ -587,6 +675,11 @@ for c in [p for p in PLAN["piezas"] if p["tipo"] == "cubeta"]:
                 c["z"] = round(arriba - c["alto"], 2)
             break
 
+# La llave se apoya en la cubierta detrás de la cubeta y su salida mira al frente, sobre la taza: en los planes de antes
+# (o en uno corregido a mano) su caja podía quedar entera sobre la taza y la llave quedaba parada en medio de ella.
+for cambio in lv.acomodar_llaves(PLAN["piezas"]):
+    avisos.append(cambio)
+
 # ---------------- armar ----------------
 objs, raices = {}, {}
 for p in PLAN["piezas"]:
@@ -625,6 +718,11 @@ for c in [p for p in PLAN["piezas"] if p["tipo"] == "cubeta" and p["id"] in objs
                                                  (cz0 - 0.01, cz1 + 0.06), GRIS))
             except Exception as e:
                 avisos.append(f"{t['id']}: no se pudo calar para la cubeta ({e})")
+
+# ---------------- tela: la trama a su medida y las sombras horneadas (decisión 042) ----------------
+# Antes de las articulaciones: con todo cerrado, que es como se ve el mueble.
+if TELAS:
+    tapiz.terminar(list(TELAS.values()), avisos)
 
 # ---------------- articulaciones ----------------
 ABRE = math.radians(100)

@@ -1,0 +1,13 @@
+{
+ "id": "espiga",
+ "nombre": "Espiga (tweed)",
+ "parecido": "lana o tweed con dibujo menudo de espiga o jaspeado",
+ "fuente": "Poly Haven, poly_wool_herringbone (CC0, https://polyhaven.com/a/poly_wool_herringbone)",
+ "mm": [
+  270.1,
+  275.7
+ ],
+ "gris": 0.8,
+ "brillo": 0.4,
+ "brillo_aspereza": 0.6
+}

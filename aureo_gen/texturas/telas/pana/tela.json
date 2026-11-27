@@ -1,0 +1,13 @@
+{
+ "id": "pana",
+ "nombre": "Pana",
+ "parecido": "con estrías o canales finos verticales (corderoy)",
+ "fuente": "Poly Haven, ribbed_corduroy (CC0, https://polyhaven.com/a/ribbed_corduroy)",
+ "mm": [
+  266.4,
+  266.7
+ ],
+ "gris": 0.8,
+ "brillo": 0.8,
+ "brillo_aspereza": 0.4
+}
