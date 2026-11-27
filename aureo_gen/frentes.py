@@ -432,40 +432,55 @@ def pegados_al_aro(piezas):
     return [f"Se quitó «{i}»: era el tramo de atrás de un aro visto en perspectiva." for i in quitar]
 
 
+def _meter_frentes(piezas, b, dentro, espesor, junta):
+    """Los frentes van dentro de la caja b: entre sus paredes, con la misma junta a cada lado; los de una misma franja se
+    reparten el ancho de adentro en la proporción que tenían. Un cajón no es más hondo que la caja."""
+    x0, x1 = b["x"] + espesor + junta, b["x"] + b["ancho"] - espesor - junta
+    z0, z1 = b["z"] + espesor + junta, b["z"] + b["alto"] - espesor - junta
+    filas = {}
+    for f in sorted(dentro, key=lambda f: f["x"]):
+        filas.setdefault(round(f["z"] + f["alto"] / 2), []).append(f)
+    for fila in filas.values():
+        util = x1 - x0 - junta * (len(fila) - 1)
+        total = sum(f["ancho"] for f in fila)
+        x = x0
+        for f in fila:
+            na = f["ancho"] * util / total
+            fz0, fz1 = max(f["z"], z0), min(f["z"] + f["alto"], z1)
+            _reubicar(piezas, f, x, fz0, max(na, 1), max(fz1 - fz0, 1))
+            if f["tipo"] == "cajon":
+                f["fondo"] = round(min(f["fondo"], b["y"] + b["fondo"] - espesor - 0.5 - f["y"]), 2)
+            x += na + junta
+
+
 def cuerpo_hueco(piezas, espesor=1.8, junta=0.3):
     """Un bloque macizo (panel grueso en las tres medidas) con cajones o puertas metidos en él es el cuerpo que los
     guarda: pasa a ser una carcasa hueca, abierta al frente, y sus frentes quedan dentro, con la misma junta a cada lado.
     Así se ve el marco de madera alrededor de los cajones, y al abrirlos hay espacio detrás (el mueble TV de FurniMesh,
-    27-11: la IA hizo el cuerpo de 200 × 47 × 22 cm macizo y los cajones encima de él)."""
+    27-11: la IA hizo el cuerpo de 200 × 47 × 22 cm macizo y los cajones encima de él).
+    Lo mismo con una carcasa abierta al ras del frente (y = 0) cuyos frentes tapan sus paredes: van dentro (en la otra
+    vuelta del mismo mueble la IA puso los cajones por delante de la caja, tapando sus cantos). Una carcasa que empieza
+    detrás de las puertas (y >= 1,5) es un mueble de puertas sobrepuestas y no se toca."""
     avisos = []
     frentes = [f for f in piezas if f["tipo"] in ("cajon", "puerta") and f["y"] < 3 and not f.get("padre")]
-    for b in [q for q in piezas if q["tipo"] == "panel" and not q.get("padre") and not q.get("animar")
-              and min(q["ancho"], q["fondo"], q["alto"]) > 6]:
+    for b in [q for q in piezas if not q.get("padre") and not q.get("animar")
+              and ((q["tipo"] == "panel" and min(q["ancho"], q["fondo"], q["alto"]) > 6) or (q["tipo"] == "carcasa" and q["y"] < 1))]:
         dentro = [f for f in frentes if b["x"] - 0.1 <= f["x"] + f["ancho"] / 2 <= b["x"] + b["ancho"] + 0.1
                   and b["z"] - 0.1 <= f["z"] + f["alto"] / 2 <= b["z"] + b["alto"] + 0.1]
         if not dentro:
             continue
-        b["tipo"], b["espesor"] = "carcasa", espesor
-        x0, x1 = b["x"] + espesor + junta, b["x"] + b["ancho"] - espesor - junta
-        z0, z1 = b["z"] + espesor + junta, b["z"] + b["alto"] - espesor - junta
-        # los frentes de una misma franja se reparten el ancho de adentro en la proporción que tenían, con la junta
-        # entre ellos y en los dos extremos
-        filas = {}
-        for f in sorted(dentro, key=lambda f: f["x"]):
-            filas.setdefault(round(f["z"] + f["alto"] / 2), []).append(f)
-        for fila in filas.values():
-            util = x1 - x0 - junta * (len(fila) - 1)
-            total = sum(f["ancho"] for f in fila)
-            x = x0
-            for f in fila:
-                na = f["ancho"] * util / total
-                fz0, fz1 = max(f["z"], z0), min(f["z"] + f["alto"], z1)
-                _reubicar(piezas, f, x, fz0, max(na, 1), max(fz1 - fz0, 1))
-                if f["tipo"] == "cajon":          # el cajón cabe en la caja, delante de su fondo
-                    f["fondo"] = round(min(f["fondo"], b["y"] + b["fondo"] - espesor - 0.5 - f["y"]), 2)
-                x += na + junta
-        avisos.append(f"«{b['nombre']}» era un bloque macizo con {len(dentro)} frente(s) metidos en él: pasa a ser una caja "
-                      f"hueca de {espesor:g} cm y los frentes van dentro, con {junta:g} cm de junta.")
+        if b["tipo"] == "panel":
+            b["tipo"], b["espesor"] = "carcasa", espesor
+            _meter_frentes(piezas, b, dentro, espesor, junta)
+            avisos.append(f"«{b['nombre']}» era un bloque macizo con {len(dentro)} frente(s) metidos en él: pasa a ser una "
+                          f"caja hueca de {espesor:g} cm y los frentes van dentro, con {junta:g} cm de junta.")
+            continue
+        e = _n(b.get("espesor")) or espesor
+        tapan = [f for f in dentro if f["x"] < b["x"] + e - 0.05 or f["x"] + f["ancho"] > b["x"] + b["ancho"] - e + 0.05
+                 or f["z"] < b["z"] + e - 0.05 or f["z"] + f["alto"] > b["z"] + b["alto"] - e + 0.05]
+        if tapan:
+            _meter_frentes(piezas, b, dentro, e, junta)
+            avisos.append(f"Los frentes de «{b['nombre']}» tapaban sus cantos: van dentro de la caja, con {junta:g} cm de junta.")
     return avisos
 
 
@@ -598,6 +613,11 @@ def juntas_medidas(piezas, m):
         aca = sorted([q for q in piezas if q["tipo"] == tipo and q["y"] < 3 and not q.get("padre")
                       and n["z0"] - 1 < q["z"] + q["alto"] / 2 < n["z1"] + 1], key=lambda q: q["x"])
         juntas = n.get("divisiones_x") or []
+        # una junta medida a menos de 6 cm de un aro o soporte que cruza el frente va detrás de él (se midió en 50 y el aro
+        # está centrado en 54: la junta asomaba a su lado)
+        cruzan = [q["x"] + q["ancho"] / 2 for q in piezas if q["tipo"] in ("pata", "panel") and not q.get("padre")
+                  and q["y"] < 0 and q["ancho"] <= 8 and q["z"] < n["z0"] + 1 and q["z"] + q["alto"] > n["z1"] - 1]
+        juntas = [min(cruzan, key=lambda c: abs(c - j)) if cruzan and min(abs(c - j) for c in cruzan) < 6 else j for j in juntas]
         # un frente de menos de 8 cm no es un cajón ni una puerta (salió uno de 4 cm cuando la ficha decía 4 cajones y
         # eran 3): se une al vecino más angosto, y la junta que lo creó no cuenta
         while len(aca) > 1:

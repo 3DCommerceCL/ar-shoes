@@ -457,5 +457,27 @@ ts = sorted([q for q in plan["piezas"] if q.get("padre") == "c2"], key=lambda q:
 ok(all(abs((q["x"] + q["ancho"] / 2) - (c["x"] + c["ancho"] * (i + 0.5) / 2)) < 0.05 for i, q in enumerate(ts)),
    "las 2 manillas del cajón largo quedan a un cuarto y a tres cuartos de su ancho")
 
+print("cajones por delante de una caja abierta al frente, y juntas que van detrás de los aros")
+mm = {"organizacion": "niveles", "niveles": [{"nivel": 1, "z0": 25.7, "z1": 47.9, "contenido": "cajones", "cantidad": 3,
+                                              "divisiones_x": [50, 150], "manillas": [1, 2, 1]}]}
+plan = {"medidas": {"ancho": 200, "fondo": 47, "alto": 50}, "materiales": [],
+        "piezas": [pieza("caja", "carcasa", 0, 0, 25.7, 200, 47, 20.4, espesor=1.8),
+                   pieza("c1", "cajon", 0, 0, 25.7, 50, 45, 19.4), pieza("c2", "cajon", 50, 0, 25.7, 100, 45, 19.4),
+                   pieza("c3", "cajon", 150, 0, 25.7, 50, 45, 19.4),
+                   pieza("aro_i", "pata", 51, -1.5, 0, 6, 50, 50, material="bronce", forma="marco"),
+                   pieza("aro_d", "pata", 149, -1.5, 0, 6, 50, 50, material="bronce", forma="marco")]}
+frentes.ajustar(plan, mm)
+caj = sorted([q for q in plan["piezas"] if q["tipo"] == "cajon"], key=lambda q: q["x"])
+ok(all(q["x"] >= 1.8 and q["x"] + q["ancho"] <= 198.2 and q["z"] >= 27.5 and q["z"] + q["alto"] <= 44.3 for q in caj),
+   "los cajones van dentro de la caja, no por delante de sus cantos")
+ok(abs(caj[0]["x"] + caj[0]["ancho"] - 53.85) < 0.05 and abs(caj[2]["x"] - 152.15) < 0.05, "las juntas quedan detrás de los aros (54 y 152)")
+antes = copy.deepcopy(plan)
+ok(frentes.ajustar(plan, mm) == [] and plan == antes, "una segunda vuelta no cambia nada")
+sobre = {"medidas": {"ancho": 80, "fondo": 40, "alto": 80}, "materiales": [],
+         "piezas": [pieza("caja", "carcasa", 0, 1.8, 10, 80, 38.2, 70, espesor=1.8),
+                    pieza("puerta", "puerta", 0, 0, 10, 80, 1.8, 70)]}
+frentes.ajustar(sobre)
+ok(de(sobre, "puerta")["x"] == 0 and de(sobre, "puerta")["ancho"] == 80, "una puerta sobrepuesta (la caja empieza detrás) no se toca")
+
 print("\ntodo bien" if not fallas else f"\n{len(fallas)} fallas")
 sys.exit(1 if fallas else 0)
