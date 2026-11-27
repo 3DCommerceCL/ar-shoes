@@ -509,6 +509,26 @@ def frentes_centrados(piezas, junta=0.3):
     return avisos
 
 
+def manillas_repartidas(piezas):
+    """Un frente con varias manillas en fila (un cajón largo con dos) las lleva repartidas parejo: cada una al centro de
+    su parte del ancho (con dos, a un cuarto y a tres cuartos). La IA las dejó corridas hacia un lado (27-11)."""
+    avisos = []
+    for f in [q for q in piezas if q["tipo"] in ("cajon", "puerta") and not q.get("padre")]:
+        hijos = sorted([h for h in piezas if h.get("padre") == f["id"] and h["tipo"] == "tirador"], key=lambda h: h["x"])
+        if len(hijos) < 2 or any(abs((h["z"] + h["alto"] / 2) - (hijos[0]["z"] + hijos[0]["alto"] / 2)) > 2 for h in hijos):
+            continue
+        k, movidas = len(hijos), 0
+        for i, h in enumerate(hijos):
+            cx = f["x"] + f["ancho"] * (i + 0.5) / k
+            nx = round(cx - h["ancho"] / 2, 2)
+            if abs(nx - h["x"]) > 0.05:
+                h["x"] = nx
+                movidas += 1
+        if movidas:
+            avisos.append(f"Las {k} manillas de «{f['nombre']}» quedan repartidas parejo en su frente.")
+    return avisos
+
+
 def aros(piezas):
     """Un aro de pletina (pata forma "marco") abraza el mueble por fuera: arranca en el piso y su barra de arriba pasa
     POR ENCIMA de lo que cruza, y por delante y por detrás de ello (al ras, sus caras quedaban en el mismo plano que la
@@ -845,6 +865,7 @@ def ajustar(plan, m=None):
     avisos += pegados_al_aro(piezas)
     avisos += frentes_centrados(piezas)
     avisos += manillas(piezas)
+    avisos += manillas_repartidas(piezas)
     avisos += aros(piezas)
     if m:          # la caja reparte los frentes en proporción: las juntas vuelven a donde se midieron
         avisos += juntas_medidas(piezas, m)

@@ -452,5 +452,10 @@ ok(abs(caj[0]["x"] + caj[0]["ancho"] - 53.45) < 0.02 and abs(caj[2]["x"] - 147.9
 antes = copy.deepcopy(plan)
 ok(frentes.ajustar(plan, mm) == [] and plan == antes, "una segunda vuelta no cambia nada")
 
+c = de(plan, "c2")
+ts = sorted([q for q in plan["piezas"] if q.get("padre") == "c2"], key=lambda q: q["x"])
+ok(all(abs((q["x"] + q["ancho"] / 2) - (c["x"] + c["ancho"] * (i + 0.5) / 2)) < 0.05 for i, q in enumerate(ts)),
+   "las 2 manillas del cajón largo quedan a un cuarto y a tres cuartos de su ancho")
+
 print("\ntodo bien" if not fallas else f"\n{len(fallas)} fallas")
 sys.exit(1 if fallas else 0)
