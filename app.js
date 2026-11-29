@@ -1,28 +1,30 @@
 // app.js — orquestador principal del loop AR
 import * as THREE from 'three';
 import { GLTFLoader } from 'three/addons/loaders/GLTFLoader.js';
-import { initPose, detectPose, extractFootLandmarks, detectDominantFoot,
-         getTrackerMode, getActiveEP } from './pose.js';
-import { createLandmarkFilters, applyFilters }      from './filter.js';
+import { initPose, detectPose, footCandidates, getTrackerMode, getActiveEP } from './pose.js';
+import { FootTracker } from './tracker.js';
 import {
-  initRenderer, loadShoeGLB, buildOccluder,
+  initRenderer, loadShoeGLB, buildOccluder, setGravityUp,
   updateShoeTransform, updateMask, renderFrame, setShoeOpacity,
 } from './renderer.js';
 
 const GLB_PATH  = './models/shoe_web.glb';
 const STATUS_EL = document.getElementById('status');
+const PARAMS    = new URLSearchParams(location.search);
+const DEBUG     = PARAMS.get('debug') === '1';
 
 let videoEl, canvasEl;
-let currentSide    = 'right';
-let filters        = null;
-let isRunning      = false;
-let noFootFrames   = 0;
-let firstDetected  = false;
-let sideCandidate      = null; // lado propuesto para el cambio con histéresis
-let sideCandidateCount = 0;
-const NO_FOOT_THRESHOLD = 8;   // ciclos sin pie antes de ocultar el zapato
-const DETECT_INTERVAL_MS = 80; // el modelo tarda; no encolar inferencias
-const SIDE_SWITCH_FRAMES = 5;  // ciclos consecutivos para confirmar cambio de pie
+let isRunning     = false;
+let firstDetected = false;
+let detMs         = 0;       // latencia media de inferencia (para ?debug=1)
+let tilt          = null;    // {beta, gamma} del sensor, para ?debug=1
+const tracker = new FootTracker();
+if (DEBUG) window.__ar = { tracker };   // para inspeccionar desde la consola o pruebas automáticas
+
+// Con WebGPU la inferencia no bloquea el hilo principal: se analiza cada frame nuevo de la cámara
+// (antes había 80 ms fijos de pausa, que sumaban retraso entre el pie y el zapato). Con WASM la
+// inferencia sí bloquea el hilo y sin pausa el video se congelaría.
+const WASM_PAUSE_MS = 80;
 
 // ---- Bootstrap ----
 async function init() {
@@ -37,8 +39,7 @@ async function init() {
   await initPose();
   await loadShoeGLB(GLB_PATH, THREE, GLTFLoader);
   buildOccluder(THREE);
-
-  filters = createLandmarkFilters(3, 30);
+  setupSensors();
 
   // UI events
   document.getElementById('btn-switch-foot').addEventListener('click', toggleFoot);
@@ -57,10 +58,10 @@ async function init() {
 
 function onRecalibrate() {
   firstDetected = false;
-  filters = createLandmarkFilters(3, 30); // no arrastrar el estado del filtro tras recalibrar
-  sideCandidate = null; sideCandidateCount = 0;
-  window._footManualOverride = false;
+  tracker.setManualSide(null);   // el lado vuelve a ser automático
+  tracker.reset();
   updateShoeTransform(null);
+  updateFootButton();
   showStep(2);
 }
 
@@ -71,83 +72,103 @@ function showStep(n) {
   if (ui) ui.style.display = 'flex';
 }
 
-// ---- Loop de render — 60fps ----
+// ---- Loop de render — frecuencia de pantalla ----
+// El zapato se mueve acá, en cada frame de pantalla, interpolado hacia la última pose del seguidor;
+// antes se movía solo al llegar cada detección (escalones de 10–20 Hz).
 function renderLoop() {
   if (!isRunning) return;
   if (videoEl && videoEl.paused) videoEl.play().catch(() => {});
-  try { renderFrame(); } catch(e) {}
+  try {
+    updateShoeTransform(tracker.display(performance.now() / 1000));
+    renderFrame();
+  } catch (e) { console.warn('[app] render:', e); }
   requestAnimationFrame(renderLoop);
 }
 
-// ---- Loop de detección — ~5fps ----
+// ---- Loop de detección ----
 async function detectionLoop() {
   while (isRunning) {
     const now = performance.now();
     const seg = await detectPose(videoEl);
+    if (seg) detMs += 0.1 * (seg.latencyMs - detMs);
+    tracker.update(seg ? footCandidates(seg) : [], videoEl.videoWidth || 1, videoEl.videoHeight || 1, now / 1000);
 
-    if (!seg) {
-      noFootFrames++;
-      if (noFootFrames > NO_FOOT_THRESHOLD) {
-        setStatus('Apuntá la cámara a tu pie ↓');
-        updateShoeTransform(null);
+    if (tracker.tracking) {
+      if (!firstDetected) {
+        firstDetected = true;
+        document.getElementById('step-2').style.display = 'none';
       }
-      await sleep(DETECT_INTERVAL_MS);
-      continue;
-    }
-
-    // Cambio de pie con histéresis: solo cambia tras varios ciclos consecutivos coincidentes
-    if (!window._footManualOverride) {
-      const detected = detectDominantFoot(seg);
-      if (detected === currentSide) {
-        sideCandidate = null; sideCandidateCount = 0;
-      } else if (detected === sideCandidate) {
-        if (++sideCandidateCount >= SIDE_SWITCH_FRAMES) {
-          currentSide = detected;
-          filters = createLandmarkFilters(3, 30); // el pie cambió: reiniciar el filtro
-          sideCandidate = null; sideCandidateCount = 0;
-          updateFootButton();
-        }
-      } else {
-        sideCandidate = detected; sideCandidateCount = 1;
+      updateFootButton();
+      let msg = `Pie ${tracker.side === 'right' ? 'derecho' : 'izquierdo'} ✓  (${getTrackerMode()}, ${getActiveEP()})`;
+      if (DEBUG) {
+        msg += ` · ${detMs.toFixed(0)} ms · ${(1 / tracker.period).toFixed(0)} Hz`;
+        msg += tilt ? ` · β${tilt.beta.toFixed(0)}° γ${tilt.gamma.toFixed(0)}°` : ' · sin sensor';
       }
+      setStatus(msg);
+    } else {
+      setStatus('Apuntá la cámara a tu pie ↓');
     }
-
-    const rawLms = extractFootLandmarks(seg, currentSide);
-    if (!rawLms) {
-      noFootFrames++;
-      if (noFootFrames > NO_FOOT_THRESHOLD) {
-        setStatus('Apuntá la cámara a tu pie ↓');
-        updateShoeTransform(null);
-      }
-      await sleep(DETECT_INTERVAL_MS);
-      continue;
-    }
-
-    noFootFrames = 0;
-
-    const lmArray  = [rawLms.heel, rawLms.toe, rawLms.ankle];
-    const smoothed = applyFilters(filters, lmArray, now / 1000);
-    const footLms  = {
-      heel: smoothed[0], toe: smoothed[1], ankle: smoothed[2],
-      bboxW: rawLms.bboxW, bboxH: rawLms.bboxH,
-      side: rawLms.side,
-      raw: rawLms.raw, dropped: rawLms.dropped,   // solo para el overlay de ?debug=1
-    };
-
-    setStatus(`Pie ${currentSide === 'right' ? 'derecho' : 'izquierdo'} ✓  (${getTrackerMode()}, ${getActiveEP()})`);
-
-    if (!firstDetected) {
-      firstDetected = true;
-      document.getElementById('step-2').style.display = 'none';
-    }
-
-    updateShoeTransform(footLms, 1);
-
-    await sleep(DETECT_INTERVAL_MS);
+    await nextFrame();
   }
 }
 
+// Esperar un frame NUEVO de la cámara (no analizar dos veces el mismo); con tope por si el
+// navegador no avisa (video oculto, pestaña en segundo plano)
+function nextFrame() {
+  if (getActiveEP() === 'wasm') return sleep(WASM_PAUSE_MS);
+  if (!videoEl.requestVideoFrameCallback) return sleep(16);
+  return Promise.race([new Promise(r => videoEl.requestVideoFrameCallback(() => r())), sleep(50)]);
+}
+
 const sleep = ms => new Promise(r => setTimeout(r, ms));
+
+// ---- Sensor de orientación (modo 3D) ----
+// La gravedad da la inclinación del piso respecto de la cámara. Android la entrega sin pedir
+// permiso; iOS exige pedirla desde un toque (botón "Activar 3D"). Sin sensor, el renderer asume que
+// el teléfono mira recto hacia abajo (la vista cenital de antes). ?beta=&gamma= la simulan (pruebas).
+function setupSensors() {
+  if (PARAMS.has('beta')) {
+    applyTilt(Number(PARAMS.get('beta')) || 0, Number(PARAMS.get('gamma')) || 0);
+    return;
+  }
+  const DOE = window.DeviceOrientationEvent;
+  if (!DOE) return;
+  if (typeof DOE.requestPermission === 'function') {
+    const btn = document.getElementById('btn-3d');
+    btn.style.display = '';
+    btn.addEventListener('click', async () => {
+      try {
+        if (await DOE.requestPermission() === 'granted') {
+          window.addEventListener('deviceorientation', onOrientation);
+          btn.style.display = 'none';
+        } else {
+          btn.textContent = '3D sin permiso';
+        }
+      } catch (e) {
+        btn.textContent = '3D no disponible';
+      }
+    });
+  } else {
+    window.addEventListener('deviceorientation', onOrientation);
+  }
+}
+
+function onOrientation(e) {
+  if (e.beta == null || e.gamma == null) return;
+  applyTilt(e.beta, e.gamma);
+}
+
+// beta/gamma (W3C DeviceOrientation, ángulos Z-X'-Y'') → "arriba" en ejes de la cámara trasera:
+// x a la derecha de la imagen, y hacia arriba de la imagen, z hacia el usuario. Teléfono acostado
+// con la pantalla arriba (β=γ=0) = cámara mirando recto abajo = (0,0,1). Solo en vertical: girado,
+// los ejes de la imagen ya no son los del teléfono y se vuelve a la vista cenital.
+function applyTilt(betaDeg, gammaDeg) {
+  const ang = screen.orientation?.angle ?? window.orientation ?? 0;
+  if (((ang % 360) + 360) % 360 !== 0) { tilt = null; setGravityUp(null); return; }
+  const b = betaDeg * Math.PI / 180, g = gammaDeg * Math.PI / 180;
+  tilt = { beta: betaDeg, gamma: gammaDeg };
+  setGravityUp({ x: -Math.sin(g) * Math.cos(b), y: Math.sin(b), z: Math.cos(g) * Math.cos(b) });
+}
 
 // ---- Cámara ----
 async function startCamera() {
@@ -169,18 +190,15 @@ async function startCamera() {
 }
 
 // ---- UI helpers ----
+// El botón fija el OTRO pie a mano (el lado deja de ser automático hasta "Reiniciar")
 function toggleFoot() {
-  currentSide = currentSide === 'right' ? 'left' : 'right';
-  window._footManualOverride = true;
-  filters = createLandmarkFilters(3, 30); // no arrastrar el filtro del pie anterior
-  sideCandidate = null; sideCandidateCount = 0;
+  tracker.setManualSide(tracker.side === 'right' ? 'left' : 'right');
   updateFootButton();
 }
 
-// El botón ofrece cambiar al OTRO pie: tiene que seguir también los cambios automáticos
 function updateFootButton() {
   document.getElementById('btn-switch-foot').textContent =
-    currentSide === 'right' ? 'Pie izquierdo' : 'Pie derecho';
+    tracker.side === 'right' ? 'Pie izquierdo' : 'Pie derecho';
 }
 
 function setStatus(msg) {

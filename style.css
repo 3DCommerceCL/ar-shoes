@@ -72,7 +72,8 @@ html, body {
 }
 
 #btn-switch-foot,
-#btn-recalibrate {
+#btn-recalibrate,
+#btn-3d {
   background: rgba(255, 255, 255, 0.15);
   backdrop-filter: blur(8px);
   -webkit-backdrop-filter: blur(8px);
@@ -88,7 +89,8 @@ html, body {
 }
 
 #btn-switch-foot:active,
-#btn-recalibrate:active {
+#btn-recalibrate:active,
+#btn-3d:active {
   background: rgba(255, 255, 255, 0.3);
 }
 

@@ -23,6 +23,8 @@ const FOOT_SHAPE = [[-0.014, -0.438], [0.023, 0.297], [-0.177, -0.342],
                     [0.177, -0.378], [-0.048, 0.300], [0.039, 0.561]];
 const FIT_DROP = 0.25;  // residuo (en largos talón→punta) desde el cual un keypoint se descarta
 const FIT_MAX  = 0.35;  // peor que esto tras descartar: no hay un pie creíble, se usa la máscara
+const CAUCHY_C = 0.12;  // residuo al que un keypoint pasa a pesar la mitad en el ajuste suave
+const SAME_FOOT = 0.35; // dos bloques a menos de esto (largos de pie) y <45° son el mismo pie
 
 let ready = false;
 let lastMode = 'none';
@@ -140,10 +142,18 @@ function fitSimilarity(P, Q, w, idx) {
   return { map: ([x, y]) => [ar * x - ai * y + br, ai * x + ar * y + bi], scale: Math.hypot(ar, ai) };
 }
 
+const ALL6 = [0, 1, 2, 3, 4, 5];
+const residuo = (fit, Q, i) => {
+  const [fx, fy] = fit.map(FOOT_SHAPE[i]);
+  return Math.hypot(fx - Q[i][0], fy - Q[i][1]) / fit.scale;
+};
+
 // Landmarks desde los KEYPOINTS del modelo (preferido: anatómicos, sin ambigüedad de 180°).
-// No se usan sueltos: se ajusta la forma media del pie a los 6 a la vez y se descartan los que no
-// encajan. Un talón suelto (el keypoint menos preciso) giraba, achicaba y corría el zapato él solo;
-// medido en clips de reserva, el ajuste baja el peor error de ángulo de 46° a 12°.
+// No se usan sueltos: se ajusta la forma media del pie a los 6 a la vez. Primero se descartan los
+// que no encajan (un talón suelto giraba, achicaba y corría el zapato él solo; en clips de reserva el
+// peor error de ángulo bajó de 46° a 12°). Después, desde ese ajuste, pesos de Cauchy: un punto
+// dudoso pierde peso de a poco en vez de entrar y salir de golpe. Mejora poco (ruido por frame en
+// los videos reales 5.8% del largo vs 6.2%, training/_temblor_medir.py; misma precisión en reserva).
 function landmarksFromKeypoints(byFoot, side, crop) {
   const block = byFoot?.[side];
   if (!block) return null;
@@ -153,22 +163,27 @@ function landmarksFromKeypoints(byFoot, side, crop) {
   // A píxeles (isótropos) con y hacia arriba; el pie izquierdo se espeja para usar la forma del derecho
   const W = crop ? crop.w : 1, H = crop ? crop.h : 1, sx = side === 'left' ? -1 : 1;
   const Q = block.map(([x, y]) => [sx * x * W, -y * H]);
-  const w = block.map(k => Math.max(k[2], 0.05));
-  const idx = [0, 1, 2, 3, 4, 5];
+  const w0 = block.map(k => Math.max(k[2], 0.05));
+  const idx = ALL6.slice();
   let fit, worst;
   for (;;) {
-    fit = fitSimilarity(FOOT_SHAPE, Q, w, idx);
+    fit = fitSimilarity(FOOT_SHAPE, Q, w0, idx);
     let wi = -1;
     worst = 0;
     for (const i of idx) {
-      const [fx, fy] = fit.map(FOOT_SHAPE[i]);
-      const r = Math.hypot(fx - Q[i][0], fy - Q[i][1]) / fit.scale;
+      const r = residuo(fit, Q, i);
       if (r > worst) { worst = r; wi = i; }
     }
     if (worst <= FIT_DROP || idx.length <= 4) break;
     idx.splice(idx.indexOf(wi), 1);
   }
   if (worst > FIT_MAX) return null;
+
+  const w = new Array(6);
+  for (let it = 0; it < 8; it++) {
+    for (const i of ALL6) w[i] = w0[i] / (1 + (residuo(fit, Q, i) / CAUCHY_C) ** 2);
+    fit = fitSimilarity(FOOT_SHAPE, Q, w, ALL6);
+  }
 
   const at = (p) => { const [x, y] = fit.map(p); return { x: sx * x / W, y: -y / H, visibility: 1 }; };
   const [, , ai, ao] = FOOT_SHAPE;
@@ -177,8 +192,53 @@ function landmarksFromKeypoints(byFoot, side, crop) {
     toe:   at(FOOT_SHAPE[5]),
     ankle: at([(ai[0] + ao[0]) / 2, (ai[1] + ao[1]) / 2]),
     side, source: 'kp', conf,
-    raw: block, dropped: [0, 1, 2, 3, 4, 5].filter(i => !idx.includes(i)), fitError: worst,
+    raw: block, dropped: ALL6.filter(i => residuo(fit, Q, i) > FIT_DROP), fitError: worst,
   };
+}
+
+// Pose 2D de unos landmarks en píxeles del frame: centro, ángulo talón→punta y largo
+export function poseOf(lm, W, H) {
+  const hx = lm.heel.x * W, hy = lm.heel.y * H, tx = lm.toe.x * W, ty = lm.toe.y * H;
+  return { cx: (hx + tx) / 2, cy: (hy + ty) / 2, a: Math.atan2(ty - hy, tx - hx), len: Math.hypot(tx - hx, ty - hy) };
+}
+
+// Pies candidatos del frame para el seguidor (tracker.js): uno por bloque de keypoints, o uno solo
+// con los dos bloques cuando caen sobre el mismo pie (el modelo duda del lado: 28% de las detecciones
+// en los videos reales; en clip03, con un solo pie a la vista, todas). Sin keypoints
+// creíbles, la máscara da candidatos sin lado (clave 'any').
+// Cada candidato: { lms: {left?, right?, any?}, poses: {...}, conf: {left?, right?}, mask? }
+export function footCandidates(seg) {
+  if (!seg) return [];
+  const W = seg.crop ? seg.crop.w : 1, H = seg.crop ? seg.crop.h : 1;
+  const feet = [];
+  for (const side of ['left', 'right']) {
+    const lm = landmarksFromKeypoints(seg.byFoot, side, seg.crop);
+    if (lm) feet.push({ lms: { [side]: lm }, poses: { [side]: poseOf(lm, W, H) }, conf: { [side]: lm.conf } });
+  }
+  if (feet.length === 2) {
+    const a = feet[0].poses.left, b = feet[1].poses.right;
+    const L = Math.exp((Math.log(a.len) + Math.log(b.len)) / 2);
+    const da = Math.abs(Math.atan2(Math.sin(a.a - b.a), Math.cos(a.a - b.a)));
+    if (Math.hypot(a.cx - b.cx, a.cy - b.cy) < SAME_FOOT * L && da < Math.PI / 4) {
+      feet.splice(0, 2, {
+        lms:   { ...feet[0].lms,   ...feet[1].lms },
+        poses: { ...feet[0].poses, ...feet[1].poses },
+        conf:  { ...feet[0].conf,  ...feet[1].conf },
+      });
+    }
+  }
+  lastMode = feet.length ? 'keypoints' : 'none';
+  if (!feet.length) {
+    for (const side of ['left', 'right']) {
+      const mk = landmarksFromMask(seg.seg, side, seg.crop);
+      if (!mk) continue;
+      const p = poseOf(mk, W, H);
+      if (feet.some(f => Math.hypot(f.poses.any.cx - p.cx, f.poses.any.cy - p.cy) < SAME_FOOT * p.len)) continue;
+      feet.push({ lms: { any: mk }, poses: { any: p }, conf: {}, mask: true });
+    }
+    if (feet.length) lastMode = 'mascara';
+  }
+  return feet;
 }
 
 export function extractFootLandmarks(seg, side = 'right') {
