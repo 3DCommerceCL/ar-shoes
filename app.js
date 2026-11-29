@@ -100,6 +100,7 @@ async function detectionLoop() {
       }
       updateFootButton();
       let msg = `Pie ${tracker.side === 'right' ? 'derecho' : 'izquierdo'} ✓  (${getTrackerMode()}, ${getActiveEP()})`;
+      msg += tilt ? ' · 3D' : ' · 2D';
       if (DEBUG) {
         msg += ` · ${detMs.toFixed(0)} ms · ${(1 / tracker.period).toFixed(0)} Hz`;
         msg += tilt ? ` · β${tilt.beta.toFixed(0)}° γ${tilt.gamma.toFixed(0)}°` : ' · sin sensor';
@@ -124,8 +125,10 @@ const sleep = ms => new Promise(r => setTimeout(r, ms));
 
 // ---- Sensor de orientación (modo 3D) ----
 // La gravedad da la inclinación del piso respecto de la cámara. Android la entrega sin pedir
-// permiso; iOS exige pedirla desde un toque (botón "Activar 3D"). Sin sensor, el renderer asume que
-// el teléfono mira recto hacia abajo (la vista cenital de antes). ?beta=&gamma= la simulan (pruebas).
+// permiso; iOS exige pedirla desde un toque del usuario. Para que el 3D no dependa de encontrar un
+// botón, el permiso se pide con el PRIMER toque en cualquier parte de la pantalla (la tarjeta de
+// inicio lo avisa) y el botón "Activar 3D" queda como respaldo. Sin sensor, vista cenital 2D.
+// ?beta=&gamma= simulan la inclinación (pruebas).
 function setupSensors() {
   if (PARAMS.has('beta')) {
     applyTilt(Number(PARAMS.get('beta')) || 0, Number(PARAMS.get('gamma')) || 0);
@@ -133,24 +136,36 @@ function setupSensors() {
   }
   const DOE = window.DeviceOrientationEvent;
   if (!DOE) return;
-  if (typeof DOE.requestPermission === 'function') {
-    const btn = document.getElementById('btn-3d');
-    btn.style.display = '';
-    btn.addEventListener('click', async () => {
-      try {
-        if (await DOE.requestPermission() === 'granted') {
-          window.addEventListener('deviceorientation', onOrientation);
-          btn.style.display = 'none';
-        } else {
-          btn.textContent = '3D sin permiso';
-        }
-      } catch (e) {
-        btn.textContent = '3D no disponible';
-      }
-    });
-  } else {
+  if (typeof DOE.requestPermission !== 'function') {
     window.addEventListener('deviceorientation', onOrientation);
+    return;
   }
+  const btn = document.getElementById('btn-3d');
+  const hint = document.getElementById('hint-3d');
+  btn.style.display = '';
+  if (hint) hint.style.display = '';
+  let pidiendo = false, listo = false;
+  const pedir = async () => {
+    if (pidiendo || listo) return;
+    pidiendo = true;
+    try {
+      if (await DOE.requestPermission() === 'granted') {
+        listo = true;
+        window.addEventListener('deviceorientation', onOrientation);
+        btn.style.display = 'none';
+        if (hint) hint.style.display = 'none';
+        document.removeEventListener('click', pedir, true);
+      } else {
+        listo = true;                       // iOS recuerda el rechazo: no volver a preguntar
+        btn.textContent = '3D sin permiso';
+        if (hint) hint.textContent = 'Sin permiso de movimiento: el zapato se ve desde arriba.';
+      }
+    } catch (e) {
+      btn.textContent = 'Activar 3D';      // p. ej. el toque no contó como gesto: reintentar
+    }
+    pidiendo = false;
+  };
+  document.addEventListener('click', pedir, true);
 }
 
 function onOrientation(e) {
