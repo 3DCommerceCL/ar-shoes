@@ -105,6 +105,7 @@ async function detectionLoop() {
           currentSide = detected;
           filters = createLandmarkFilters(3, 30); // el pie cambió: reiniciar el filtro
           sideCandidate = null; sideCandidateCount = 0;
+          updateFootButton();
         }
       } else {
         sideCandidate = detected; sideCandidateCount = 1;
@@ -130,6 +131,7 @@ async function detectionLoop() {
       heel: smoothed[0], toe: smoothed[1], ankle: smoothed[2],
       bboxW: rawLms.bboxW, bboxH: rawLms.bboxH,
       side: rawLms.side,
+      raw: rawLms.raw, dropped: rawLms.dropped,   // solo para el overlay de ?debug=1
     };
 
     setStatus(`Pie ${currentSide === 'right' ? 'derecho' : 'izquierdo'} ✓  (${getTrackerMode()}, ${getActiveEP()})`);
@@ -172,6 +174,11 @@ function toggleFoot() {
   window._footManualOverride = true;
   filters = createLandmarkFilters(3, 30); // no arrastrar el filtro del pie anterior
   sideCandidate = null; sideCandidateCount = 0;
+  updateFootButton();
+}
+
+// El botón ofrece cambiar al OTRO pie: tiene que seguir también los cambios automáticos
+function updateFootButton() {
   document.getElementById('btn-switch-foot').textContent =
     currentSide === 'right' ? 'Pie izquierdo' : 'Pie derecho';
 }

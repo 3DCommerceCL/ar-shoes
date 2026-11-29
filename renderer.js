@@ -1,13 +1,25 @@
 // Three.js — render del GLB sobre el feed de cámara (sin stencil por ahora)
 
+// models/shoe_web.glb (mocasín de Sketchfab), medido desde sus vértices: la punta apunta a +Z,
+// arriba es +Y y es un zapato IZQUIERDO. La escala sale de su largo real, no de una constante.
+const SHOE_IS_LEFT = true;
+// Largo del zapato respecto de la distancia talón→punta del dedo entre keypoints. En el pie del
+// rig, el zapato sobresale ~0.5 cm detrás del talón y ~1.5 cm delante de la punta.
+const SHOE_OVER_KP = 1.13;
+
 let renderer, scene, camera;
-let videoMesh, shoeModel;
+let canvasEl, videoSrc;
+let videoMesh, shoeRoot, shoeSide, shoeModel;
 let videoTexture;
 let THREE_ref;
 let debugCanvas, debugCtx;
+let shoeLen = 1;
+let aspect = 1, planeW = 2, planeH = 2, lastVW = 0, lastVH = 0;
 
 function initRenderer(canvas, videoEl, THREE, GLTFLoader) {
   THREE_ref = THREE;
+  canvasEl = canvas;
+  videoSrc = videoEl;
 
   renderer = new THREE.WebGLRenderer({
     canvas,
@@ -25,7 +37,7 @@ function initRenderer(canvas, videoEl, THREE, GLTFLoader) {
   camera = new THREE.OrthographicCamera(-1, 1, 1, -1, 0.1, 100);
   camera.position.z = 5;
 
-  // Fondo: feed de cámara en un plano en z=0
+  // Fondo: feed de cámara en un plano en z=0 (layout() le da el tamaño)
   videoTexture = new THREE.VideoTexture(videoEl);
   videoTexture.colorSpace = THREE.SRGBColorSpace;
   const bgGeo = new THREE.PlaneGeometry(2, 2);
@@ -49,9 +61,38 @@ function initRenderer(canvas, videoEl, THREE, GLTFLoader) {
     debugCtx = debugCanvas.getContext('2d');
   }
 
+  layout();
   window.addEventListener('resize', () => onResize(canvas));
 
   return { renderer, scene, camera };
+}
+
+// Cámara isótropa (una unidad mide lo mismo en x que en y; con el frustum cuadrado de antes el
+// zapato se estiraba en vertical en un teléfono) y video en modo "cover": llena la pantalla sin
+// deformarse. Landmarks, zapato y puntos de debug pasan todos por la misma cuenta (toWorld).
+function layout() {
+  aspect = (canvasEl.clientWidth || 1) / (canvasEl.clientHeight || 1);
+  camera.left = -aspect; camera.right = aspect; camera.top = 1; camera.bottom = -1;
+  camera.updateProjectionMatrix();
+  lastVW = videoSrc.videoWidth || 0;
+  lastVH = videoSrc.videoHeight || 0;
+  const va = lastVW && lastVH ? lastVW / lastVH : aspect;
+  if (va > aspect) { planeH = 2; planeW = 2 * va; } else { planeW = 2 * aspect; planeH = 2 * aspect / va; }
+  videoMesh.scale.set(planeW / 2, planeH / 2, 1);
+}
+
+// El video recién informa su tamaño al cargar (y puede cambiarlo al rotar el teléfono)
+function syncLayout() {
+  if ((videoSrc.videoWidth || 0) !== lastVW || (videoSrc.videoHeight || 0) !== lastVH) layout();
+}
+
+// Coordenadas normalizadas del frame de video → mundo / píxeles de pantalla
+function toWorld(lm) {
+  return { x: (lm.x - 0.5) * planeW, y: -(lm.y - 0.5) * planeH };
+}
+function toScreen(lm, W, H) {
+  const w = toWorld(lm);
+  return { x: (w.x / aspect + 1) / 2 * W, y: (1 - w.y) / 2 * H };
 }
 
 async function loadShoeGLB(path, THREE, GLTFLoader) {
@@ -62,11 +103,11 @@ async function loadShoeGLB(path, THREE, GLTFLoader) {
       (gltf) => {
         shoeModel = gltf.scene;
 
-        // Centrar modelo en bounding box
-        const box    = new THREE.Box3().setFromObject(shoeModel);
-        const center = new THREE.Vector3();
-        box.getCenter(center);
+        // Centrar el modelo dentro de su contenedor y tomar su largo real (eje de la punta)
+        const box    = new THREE.Box3().setFromObject(shoeModel, true);
+        const center = box.getCenter(new THREE.Vector3());
         shoeModel.position.sub(center);
+        shoeLen = box.getSize(new THREE.Vector3()).z;
 
         // Materiales simplificados para iOS WebGL
         shoeModel.traverse(child => {
@@ -83,11 +124,26 @@ async function loadShoeGLB(path, THREE, GLTFLoader) {
           }
         });
 
-        shoeModel.renderOrder = 2;
-        shoeModel.visible     = true; // visible desde el inicio para verificar render
-        scene.add(shoeModel);
+        // Jerarquía: shoeRoot (posición, giro en pantalla, escala) → base (orientación fija:
+        // arriba del zapato hacia la cámara, punta hacia +X) → shoeSide (espejo izq/der) → GLB.
+        // El giro en pantalla tiene que ir AFUERA de la orientación base: aplicado adentro, en
+        // los ejes del propio modelo, el ángulo del pie hacía rodar al zapato sobre su largo.
+        shoeSide = new THREE.Group();
+        shoeSide.add(shoeModel);
+        const base = new THREE.Group();
+        base.quaternion.setFromRotationMatrix(new THREE.Matrix4().makeBasis(
+          new THREE.Vector3(0, 1, 0),   // +X del modelo (costado) → +Y de pantalla
+          new THREE.Vector3(0, 0, 1),   // +Y del modelo (arriba)  → hacia la cámara
+          new THREE.Vector3(1, 0, 0),   // +Z del modelo (punta)   → +X de pantalla
+        ));
+        base.add(shoeSide);
+        shoeRoot = new THREE.Group();
+        shoeRoot.add(base);
+        shoeRoot.renderOrder = 2;
+        shoeRoot.visible     = false;
+        scene.add(shoeRoot);
 
-        console.log('[renderer] GLB cargado:', path);
+        console.log('[renderer] GLB cargado:', path, '| largo', shoeLen.toFixed(3));
         resolve(shoeModel);
       },
       (progress) => {
@@ -102,52 +158,37 @@ async function loadShoeGLB(path, THREE, GLTFLoader) {
   });
 }
 
-// Posicionar zapato usando landmarks 2D directamente
+// Posicionar zapato usando landmarks 2D: el talón y la punta del dedo fijan centro, giro y escala
 function updateShoeTransform(footLandmarks, scaleFactor = 1) {
-  if (!shoeModel) return;
+  if (!shoeRoot) return;
 
   if (!footLandmarks) {
-    shoeModel.visible = false;
+    shoeRoot.visible = false;
     clearDebug();
     return;
   }
+  syncLayout();
 
-  shoeModel.visible = true;
+  shoeRoot.visible = true;
 
-  // Landmarks a NDC [-1, 1]
-  const hx = footLandmarks.heel.x * 2 - 1;
-  const hy = -(footLandmarks.heel.y * 2 - 1);
-  const tx = footLandmarks.toe.x  * 2 - 1;
-  const ty = -(footLandmarks.toe.y  * 2 - 1);
-  const ax = footLandmarks.ankle.x * 2 - 1;
-  const ay = -(footLandmarks.ankle.y * 2 - 1);
+  const h = toWorld(footLandmarks.heel);
+  const t = toWorld(footLandmarks.toe);
+  const footLen = Math.hypot(t.x - h.x, t.y - h.y);
 
-  // Centrar en el ancla (centroide del blob del pie)
-  const cx = ax;
-  const cy = ay;
-
-  // Ángulo del eje principal (heel → toe)
-  const angle = Math.atan2(ty - hy, tx - hx);
-
-  // El modelo mide ~0.262 unidades en largo
-  // Queremos que el zapato ocupe aprox. el tamaño detectado del pie, cap 35% pantalla
-  // Usar el bbox del pie para escala (más estable que heel-toe distance)
-  const bboxSpan  = Math.max(footLandmarks.bboxW ?? 0, footLandmarks.bboxH ?? 0);
-  const footLen   = Math.sqrt((tx - hx) ** 2 + (ty - hy) ** 2);
-  const span      = Math.max(bboxSpan, footLen);
-  // Zapato ocupa 70% del span detectado, mínimo 20% pantalla, máximo 38%
-  const targetNDC = Math.max(Math.min(span * 0.70, 0.38), 0.20);
-  const scale     = targetNDC / 0.262;
-
-  shoeModel.position.set(cx, cy, 1);
-  shoeModel.rotation.set(-Math.PI / 2, 0, angle + Math.PI);
-  shoeModel.scale.setScalar(scale);
+  shoeRoot.position.set((h.x + t.x) / 2, (h.y + t.y) / 2, 1);
+  shoeRoot.rotation.set(0, 0, Math.atan2(t.y - h.y, t.x - h.x));
+  shoeRoot.scale.setScalar(scaleFactor * SHOE_OVER_KP * footLen / shoeLen);
+  // El asset es un zapato izquierdo: para el pie derecho se espeja su contenedor
+  shoeSide.scale.x = (footLandmarks.side === 'left') === SHOE_IS_LEFT ? 1 : -1;
 
   // Dibujar puntos de debug
   drawDebugDots(footLandmarks);
 }
 
-// Dibujar puntos de landmarks sobre el canvas de debug
+// Dibujar landmarks sobre el canvas de debug: grandes los que usa el zapato, chicos los 6
+// keypoints crudos del modelo (tachados los que el ajuste de forma descartó)
+const KP_COLORS = ['#ff3333', '#33ff33', '#3399ff', '#3399ff', '#ffcc00', '#33ff33'];
+
 function drawDebugDots(footLandmarks) {
   if (!debugCtx || !debugCanvas) return;
 
@@ -157,6 +198,21 @@ function drawDebugDots(footLandmarks) {
   debugCanvas.height = H;
   debugCtx.clearRect(0, 0, W, H);
 
+  (footLandmarks.raw || []).forEach(([x, y], i) => {
+    const p = toScreen({ x, y }, W, H);
+    debugCtx.beginPath();
+    debugCtx.arc(p.x, p.y, 5, 0, Math.PI * 2);
+    debugCtx.strokeStyle = KP_COLORS[i];
+    debugCtx.lineWidth = 2;
+    debugCtx.stroke();
+    if (footLandmarks.dropped?.includes(i)) {
+      debugCtx.beginPath();
+      debugCtx.moveTo(p.x - 7, p.y - 7); debugCtx.lineTo(p.x + 7, p.y + 7);
+      debugCtx.moveTo(p.x + 7, p.y - 7); debugCtx.lineTo(p.x - 7, p.y + 7);
+      debugCtx.stroke();
+    }
+  });
+
   const pts = [
     { lm: footLandmarks.heel,  color: '#ff3333', label: 'heel' },
     { lm: footLandmarks.toe,   color: '#33ff33', label: 'toe'  },
@@ -165,8 +221,7 @@ function drawDebugDots(footLandmarks) {
 
   for (const { lm, color, label } of pts) {
     if (!lm) continue;
-    const x = lm.x * W;
-    const y = lm.y * H;
+    const { x, y } = toScreen(lm, W, H);
     debugCtx.beginPath();
     debugCtx.arc(x, y, 10, 0, Math.PI * 2);
     debugCtx.fillStyle = color;
@@ -199,11 +254,13 @@ function setShoeOpacity(value) {
 
 function renderFrame() {
   if (!renderer) return;
+  syncLayout();
   renderer.render(scene, camera);
 }
 
 function onResize(canvas) {
   renderer.setSize(canvas.clientWidth, canvas.clientHeight);
+  layout();
 }
 
 export {
