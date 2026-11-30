@@ -3,8 +3,9 @@ import * as THREE from 'three';
 import { GLTFLoader } from 'three/addons/loaders/GLTFLoader.js';
 import { initPose, detectPose, footCandidates, getTrackerMode, getActiveEP } from './pose.js';
 import { FootTracker } from './tracker.js';
+import { FootTilt } from './pose3d.js';
 import {
-  initRenderer, loadShoeGLB, buildOccluder, setGravityUp,
+  initRenderer, loadShoeGLB, buildOccluder, setGravityUp, getGravityUp, camaraVideo,
   updateShoeTransform, updateMask, renderFrame, setShoeOpacity,
 } from './renderer.js';
 
@@ -12,6 +13,9 @@ const GLB_PATH  = './models/shoe_web.glb';
 const STATUS_EL = document.getElementById('status');
 const PARAMS    = new URLSearchParams(location.search);
 const DEBUG     = PARAMS.get('debug') === '1';
+// Inclinación propia del pie (talón levantado, de costado) con PnP; ?giro=0 la apaga (zapato
+// siempre apoyado en el piso, como antes) para comparar
+const GIRO      = PARAMS.get('giro') !== '0';
 
 let videoEl, canvasEl;
 let isRunning     = false;
@@ -19,7 +23,8 @@ let firstDetected = false;
 let detMs         = 0;       // latencia media de inferencia (para ?debug=1)
 let tilt          = null;    // {beta, gamma} del sensor, para ?debug=1
 const tracker = new FootTracker();
-if (DEBUG) window.__ar = { tracker };   // para inspeccionar desde la consola o pruebas automáticas
+const footTilt = new FootTilt();
+if (DEBUG) window.__ar = { tracker, footTilt };   // para inspeccionar desde la consola o pruebas automáticas
 
 // Con WebGPU la inferencia no bloquea el hilo principal: se analiza cada frame nuevo de la cámara
 // (antes había 80 ms fijos de pausa, que sumaban retraso entre el pie y el zapato). Con WASM la
@@ -60,6 +65,7 @@ function onRecalibrate() {
   firstDetected = false;
   tracker.setManualSide(null);   // el lado vuelve a ser automático
   tracker.reset();
+  footTilt.reset();
   updateShoeTransform(null);
   updateFootButton();
   showStep(2);
@@ -79,7 +85,13 @@ function renderLoop() {
   if (!isRunning) return;
   if (videoEl && videoEl.paused) videoEl.play().catch(() => {});
   try {
-    updateShoeTransform(tracker.display(performance.now() / 1000));
+    const t = performance.now() / 1000;
+    const lm = tracker.display(t);
+    if (lm && GIRO) {
+      lm.tilt = footTilt.display(t);
+      if (DEBUG) lm.pnp = footTilt.debug?.pts;
+    }
+    updateShoeTransform(lm);
     renderFrame();
   } catch (e) { console.warn('[app] render:', e); }
   requestAnimationFrame(renderLoop);
@@ -91,7 +103,11 @@ async function detectionLoop() {
     const now = performance.now();
     const seg = await detectPose(videoEl);
     if (seg) detMs += 0.1 * (seg.latencyMs - detMs);
-    tracker.update(seg ? footCandidates(seg) : [], videoEl.videoWidth || 1, videoEl.videoHeight || 1, now / 1000);
+    const W = videoEl.videoWidth || 1, H = videoEl.videoHeight || 1, t = now / 1000;
+    tracker.update(seg ? footCandidates(seg) : [], W, H, t);
+    if (seg) updateMask(seg);
+    // la inclinación solo con detecciones que el seguidor aceptó (si no, puede ser el otro pie)
+    if (GIRO) footTilt.update(tracker.tOk === t ? tracker.lastLms : null, W, H, camaraVideo(W, H), getGravityUp(), t);
 
     if (tracker.tracking) {
       if (!firstDetected) {
@@ -104,6 +120,11 @@ async function detectionLoop() {
       if (DEBUG) {
         msg += ` · ${detMs.toFixed(0)} ms · ${(1 / tracker.period).toFixed(0)} Hz`;
         msg += tilt ? ` · β${tilt.beta.toFixed(0)}° γ${tilt.gamma.toFixed(0)}°` : ' · sin sensor';
+        const g = footTilt.debug, e = footTilt.est, deg = r => (r * 180 / Math.PI).toFixed(0);
+        if (GIRO && g && e) {
+          msg += ` · cab ${deg(e.pitch)}° ala ${deg(e.roll)}° (crudo ${deg(g.pitch)}/${deg(g.roll)},`;
+          msg += ` base ${deg(g.base[0])}/${deg(g.base[1])}, err ${(g.err * 100).toFixed(0)}%)`;
+        }
       }
       setStatus(msg);
     } else {
