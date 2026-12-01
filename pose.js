@@ -39,12 +39,13 @@ export async function initPose() {
   console.log('[pose] FootNet listo:', url, '| EP:', ep);
 }
 
-// Devuelve el resultado crudo del modelo (o null). app.js lo pasa a extractFootLandmarks.
-export async function detectPose(videoEl) {
+// Devuelve el resultado crudo del modelo (o null). centro: dónde centrar el recorte cuadrado que ve
+// el modelo (normalizado; null = centro del frame), ver app.js.
+export async function detectPose(videoEl, centro = null) {
   if (!ready || !videoEl.videoWidth) return null;
   let r;
   try {
-    r = await runInference(videoEl);
+    r = await runInference(videoEl, centro);
   } catch (e) {
     console.warn('[pose] inferencia falló:', e.message);
     return null;

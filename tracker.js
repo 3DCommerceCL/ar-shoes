@@ -63,6 +63,7 @@ export class FootTracker {
     this.tOk = 0; this.tSide = 0; this.f = null; this.L = 1; this.ua = 0;
     this.disp = null; this.tDisp = 0; this.period = 0.1; this.tLast = null;
     this.W = 1; this.H = 1; this.lastLms = null;
+    this.usado = null; this.t0 = 0;   // para FeetTracker: candidato tomado en la última detección
   }
 
   // Lado fijado con el botón: manda hasta que se llame setManualSide(null) (Reiniciar)
@@ -73,17 +74,21 @@ export class FootTracker {
 
   get tracking() { return this.est !== null; }
 
-  // feet: footCandidates() de pose.js; W×H: tamaño del frame de video; t en segundos
-  update(feet, W, H, t) {
+  // feet: footCandidates() de pose.js; W×H: tamaño del frame de video; t en segundos.
+  // otros: pies que sigue OTRO seguidor (FeetTracker): no se pueden tomar, pero cuentan como "el otro
+  // pie a la vista" para decidir el lado. Sin otros, idéntico a Seguidor de _temblor_medir.py.
+  update(feet, W, H, t, otros = []) {
     if (this.tLast !== null) this.period += 0.2 * ((t - this.tLast) - this.period);
     this.tLast = t; this.W = W; this.H = H;
+    this.usado = null;
+    const resto = pie => feet.filter(c => c !== pie).concat(otros);
 
     if (!this.est) {
       // arrancar con un pie que ya estaba en la detección anterior; el más centrado en la imagen
       const st = this._stable(feet.filter(c => !c.mask));
       if (st.length) {
         const pie = argmin(st, c => { const p = poseFor(c, 'right'); return Math.hypot(p.cx - W / 2, p.cy - H / 2); });
-        this._start(pie, this._initialSide(pie, feet.filter(c => c !== pie)), t);
+        this._start(pie, this._initialSide(pie, resto(pie)), t);
       }
       this.prev = feet;
       return;
@@ -92,8 +97,9 @@ export class FootTracker {
     const inside = feet.filter(c => near(poseFor(c, this.side), this.est, dt));
     if (inside.length) {
       const pie = argmin(inside, c => { const p = poseFor(c, this.side); return Math.hypot(p.cx - this.est.cx, p.cy - this.est.cy); });
-      this._evidence(pie, feet.filter(c => c !== pie), t);
+      this._evidence(pie, resto(pie), t);
       this.miss = 0;
+      this.usado = pie;
       if (pie.poses[this.side] || pie.mask) {
         this.est = this._filter(poseFor(pie, this.side), t);
         this.lastLms = lmsFor(pie, this.side);
@@ -104,7 +110,7 @@ export class FootTracker {
       const st = this._stable(feet.filter(c => !c.mask));
       if (this.miss >= REINIT && st.length) {
         const pie = argmin(st, c => { const p = poseFor(c, 'right'); return Math.hypot(p.cx - this.est.cx, p.cy - this.est.cy); });
-        this._start(pie, this._initialSide(pie, feet.filter(c => c !== pie)), t);
+        this._start(pie, this._initialSide(pie, resto(pie)), t);
       } else if (t - this.tOk > LOST_S) {
         this.est = null; this.disp = null;
       }
@@ -161,6 +167,7 @@ export class FootTracker {
     this.est = this._filter(poseFor(pie, this.side), t);
     this.lastLms = lmsFor(pie, this.side);
     this.tOk = t; this.tSide = t; this.miss = 0;
+    this.usado = pie; this.t0 = t;
   }
 
   _evidence(pie, others, t) {
@@ -194,6 +201,73 @@ export class FootTracker {
     this.L = Math.exp(ll);
     return { cx, cy, a, len: this.L };
   }
+}
+
+// ---- Dos pies (fase E1 del roadmap) ----
+// Dos seguidores, uno por pie físico. Cada detección la reparte el que ya seguía un pie desde antes
+// (toma su candidato primero) y el otro solo puede tomar o arrancar con lo que queda lejos de ese pie.
+// Si los dos terminan sobre el mismo pie (los dos bloques de keypoints sobre un pie, separados), sobra
+// el más nuevo. Con los dos a la vista el lado sale del orden en la imagen (regla POV: el izquierdo a la
+// izquierda, 17 de 17 etiquetas). Esto no está en _temblor_medir.py: allá se mide un solo seguidor,
+// que acá es el mismo FootTracker sin cambios.
+const SEPARA = 0.35;   // en largos de pie: más cerca que esto, es el mismo pie (como SAME_FOOT de pose.js)
+
+export class FeetTracker {
+  constructor() { this.pies = [new FootTracker(), new FootTracker()]; this.manual = null; }
+
+  reset() { for (const p of this.pies) p.reset(); }
+
+  get tracking() { return this.pies.some(p => p.tracking); }
+
+  // el que sigue un pie desde hace más tiempo (el del botón y la barra de estado)
+  get principal() {
+    const v = this.pies.filter(p => p.tracking);
+    return v.length ? argmin(v, p => p.t0) : this.pies[0];
+  }
+  get otro() { return this.pies[0] === this.principal ? this.pies[1] : this.pies[0]; }
+
+  // Botón: fija el lado del principal y el opuesto para el otro; null = automático
+  setManualSide(side) {
+    this.manual = side;
+    const opuesto = side === 'left' ? 'right' : side === 'right' ? 'left' : null;
+    const p = this.principal, o = this.otro;
+    p.setManualSide(side);
+    o.setManualSide(opuesto);
+  }
+
+  update(feet, W, H, t) {
+    const cerca = (c, p) => {
+      if (!p.est) return false;
+      const q = poseFor(c, 'right');
+      return Math.hypot(q.cx - p.est.cx, q.cy - p.est.cy) < SEPARA * p.est.len;
+    };
+    const [p1, p2] = this.pies.slice().sort((a, b) => (b.tracking - a.tracking) || (a.t0 - b.t0));
+    const deP2 = feet.filter(c => cerca(c, p2));
+    p1.update(feet.filter(c => !deP2.includes(c)), W, H, t, deP2);
+    const tomado = p1.usado;
+    const deP1 = feet.filter(c => c === tomado || cerca(c, p1));
+    p2.update(feet.filter(c => !deP1.includes(c)), W, H, t, deP1);
+    // los dos sobre el mismo pie: sobra el más nuevo
+    if (p1.est && p2.est &&
+        Math.hypot(p1.est.cx - p2.est.cx, p1.est.cy - p2.est.cy) < SEPARA * Math.min(p1.est.len, p2.est.len)) {
+      (p1.t0 > p2.t0 ? p1 : p2).reset();
+    }
+    this._lados();
+  }
+
+  // Con los dos pies seguidos y el mismo lado en ambos, decide el orden en la imagen
+  _lados() {
+    const [a, b] = this.pies;
+    if (!a.est || !b.est || a.side !== b.side || this.manual) return;
+    const dx = b.est.cx - a.est.cx;
+    if (Math.abs(dx) < 0.3 * Math.min(a.est.len, b.est.len)) return;   // sin orden claro: esperar
+    const [izq, der] = dx > 0 ? [a, b] : [b, a];
+    izq.side = 'left'; izq.S = -1;
+    der.side = 'right'; der.S = 1;
+  }
+
+  // Landmarks a dibujar de cada pie (null si ese seguidor no sigue nada)
+  display(t) { return this.pies.map(p => p.display(t)); }
 }
 
 function argmin(arr, f) {

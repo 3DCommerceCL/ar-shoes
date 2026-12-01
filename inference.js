@@ -35,14 +35,19 @@ export async function initInference(modelUrl, metaUrl = null) {
   return activeEP;
 }
 
-// center-crop cuadrado + resize 256 + normalize → Float32 NCHW
-function preprocess(src) {
+// recorte cuadrado (lado = lado corto del frame) + resize 256 + normalize → Float32 NCHW.
+// centro = {x, y} normalizados del frame donde centrar el recorte (se acota al frame); sin centro, el
+// del frame. Con el teléfono vertical solo puede correrse arriba/abajo.
+function preprocess(src, centro = null) {
   _canvas = _canvas || document.createElement('canvas');
   _canvas.width = INPUT; _canvas.height = INPUT;
   const ctx = _canvas.getContext('2d', { willReadFrequently: true });
   const w = src.videoWidth || src.naturalWidth || src.width;
   const h = src.videoHeight || src.naturalHeight || src.height;
-  const s = Math.min(w, h), sx = (w - s) / 2, sy = (h - s) / 2;
+  const s = Math.min(w, h);
+  const cx = centro ? centro.x * w : w / 2, cy = centro ? centro.y * h : h / 2;
+  const sx = Math.round(Math.min(w - s, Math.max(0, cx - s / 2)));
+  const sy = Math.round(Math.min(h - s, Math.max(0, cy - s / 2)));
   ctx.drawImage(src, sx, sy, s, s, 0, 0, INPUT, INPUT);
   const { data } = ctx.getImageData(0, 0, INPUT, INPUT);
 
@@ -101,9 +106,9 @@ function kpsFromHeatmaps(hm, crop, numKp) {
   return kps;
 }
 
-export async function runInference(src) {
+export async function runInference(src, centro = null) {
   if (!session) throw new Error('Llamá initInference() primero');
-  const { tensor, crop } = preprocess(src);
+  const { tensor, crop } = preprocess(src, centro);
   const t0 = performance.now();
   const out = await session.run({ [session.inputNames[0]]: tensor });
   const latencyMs = performance.now() - t0;
